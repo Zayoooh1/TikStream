@@ -130,6 +130,7 @@ private:
     void handleGiftTtsAndSoundboard(const QString &user, const QString &giftName, int count, int diamonds, const QString &detail);
     void handleFollowTts(const QString &user);
     void handleChatTts(const QString &platform, const QString &user, const QString &text);
+    int addTtsFilterWords(const QString &rawWords);
     void startStreamTelemetry();
     void finalizeStreamTelemetry();
     void applyHotkeys();
@@ -162,6 +163,7 @@ private:
     void toggleReplay();
     void saveReplay();
     void openSettings();
+    void openSettingsPage(const QString &pageTitle);
     void checkForUpdates(bool manual);
     void showUpdateDialog(const QJsonObject &info);
     void exportSceneCollection();

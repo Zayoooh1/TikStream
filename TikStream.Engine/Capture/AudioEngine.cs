@@ -53,15 +53,30 @@ public sealed class AudioEngine : IDisposable
     private readonly Dictionary<string, (string Key, DateTime Retry)> _failed = new();
 
     /// <summary>
-    /// Converts a UI slider value (0..2, i.e. 0%..200%) into linear amplitude gain using an OBS-style perceptual curve:
-    /// 0% = -inf dB, 0..100% = smooth perceptual taper to 0.0 dB unity gain (v^2.2), 100..200% = smooth +0..+18 dB boost.
+    /// Converts a UI slider value (0..2, i.e. 0%..200%) into dB gain using a C1-smooth perceptual curve:
+    /// 0% = -inf dB, 0..100% = square-law perceptual taper to 0.0 dB unity gain (v^2, -12 dB at 50%),
+    /// 100..200% = smooth progressive boost from 0 dB to +54 dB (18*t + 36*t^2: +18 dB at 150%, +33.8 dB at 175%, +54 dB at 200%)
+    /// so quiet sources (e.g. low-volume Spotify/games/Discord at -40..-60 dBFS) reach full stream loudness effortlessly.
+    /// </summary>
+    public static float VolumeToDb(float sliderValue)
+    {
+        if (sliderValue <= 0.0001f) return float.NegativeInfinity;
+        float v = Math.Clamp(sliderValue, 0f, 2f);
+        if (v <= 1f) return 40f * MathF.Log10(v); // 20 * log10(v^2)
+        float t = v - 1f;
+        return 18f * t + 36f * t * t;
+    }
+
+    /// <summary>
+    /// Converts a UI slider value (0..2, i.e. 0%..200%) into linear amplitude gain.
     /// </summary>
     public static float VolumeToGain(float sliderValue)
     {
         if (sliderValue <= 0.0001f) return 0f;
         float v = Math.Clamp(sliderValue, 0f, 2f);
-        if (v <= 1f) return MathF.Pow(v, 2.2f);
-        float boostDb = (v - 1f) * 18f;
+        if (v <= 1f) return v * v;
+        float t = v - 1f;
+        float boostDb = 18f * t + 36f * t * t;
         return MathF.Pow(10f, boostDb / 20f);
     }
 
@@ -112,7 +127,8 @@ public sealed class AudioEngine : IDisposable
                     inp.SetRouting(onV, onH);
                     inp.SetMonitorMode(d.MonitorMode);
                     inp.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
-                        d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
+                        d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
+                        d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
                     inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
                 }
             }
@@ -126,7 +142,8 @@ public sealed class AudioEngine : IDisposable
                     inp.SetRouting(onV, onH);
                     inp.SetMonitorMode(string.IsNullOrEmpty(d.MonitorMode) ? "MonitorAndOutput" : d.MonitorMode);
                     inp.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
-                        d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
+                        d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
+                        d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
                     inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
                 }
             }
@@ -161,7 +178,8 @@ public sealed class AudioEngine : IDisposable
                     inp.SetRouting(onV && !muted, onH);
                     inp.SetMonitorMode(mon);
                     inp.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
-                        d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
+                        d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
+                        d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
                     inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
                 }
                 string role = (d.AlertRole ?? "").Trim().ToLowerInvariant();
@@ -248,7 +266,8 @@ public sealed class AudioEngine : IDisposable
             {
                 i.SetMonitorMode(d.MonitorMode);
                 i.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
-                    d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio,
+                    d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
+                    d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio,
                     d.LimiterEnabled, d.LimiterCeilingDb);
                 i.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb,
                     d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
@@ -315,7 +334,7 @@ public sealed class AudioEngine : IDisposable
                 if (horizBuffer != null) Array.Clear(horizBuffer, 0, samples);
                 foreach (var inp in _inputs.Values)
                 {
-                    if (inp.IsMonitorOnly || inp.Peak <= 0f) continue;
+                    if (inp.IsMonitorOnly || inp.BlockPeak <= 0f) continue;
                     if (!inp.RouteVertical && (horizBuffer == null || !inp.RouteHorizontal)) continue;
                     float outG = inp.HasSplitMonitorGain ? inp.OutputGain : 1f;
                     if (outG <= 0f) continue;
@@ -363,7 +382,7 @@ public sealed class AudioEngine : IDisposable
             }
             foreach (var inp in _inputs.Values)
             {
-                if (!inp.IsMonitored || inp.Peak <= 0f) continue;
+                if (!inp.IsMonitored || inp.BlockPeak <= 0f) continue;
                 float monG = inp.HasSplitMonitorGain ? inp.MonitorGain : 1f;
                 if (monG <= 0f) continue;
                 if (!hasMonitor)
@@ -691,9 +710,15 @@ public sealed class AudioEngine : IDisposable
         public float SidechainLevel => _volume.Volume > 0f ? _dynamics.PostGatePeak : 0f;
         public volatile bool Stopped;
         public float Peak;
-        public float MeterPeak => HasSplitMonitorGain
-            ? Peak * (IsMonitorOnly ? MonitorGain : OutputGain)
-            : Peak;
+        public float BlockPeak => _tap.LastPeak;
+        public float MeterPeak
+        {
+            get
+            {
+                float p = MathF.Max(Peak, _tap.LastPeak);
+                return HasSplitMonitorGain ? p * (IsMonitorOnly ? MonitorGain : OutputGain) : p;
+            }
+        }
 
         public void SetRouting(bool vertical, bool horizontal)
         {
@@ -781,11 +806,11 @@ public sealed class AudioEngine : IDisposable
             _noiseSuppressor.SetMuted(v <= 0f);
         }
 
-        public void SetFilters(int syncOffsetMs, bool nsOn, string? nsMethod, int nsLevelDb, bool gateOn, float gateDb, bool compOn, float compDb, float compRatio, bool limOn, float limDb)
+        public void SetFilters(int syncOffsetMs, bool nsOn, string? nsMethod, int nsLevelDb, bool gateOn, float gateDb, bool gainOn, float gainDb, bool compOn, float compDb, float compRatio, bool limOn, float limDb)
         {
             _delay.Configure(syncOffsetMs);
             _noiseSuppressor.Configure(nsOn, nsMethod, nsLevelDb);
-            _dynamics.Configure(gateOn, gateDb, compOn, compDb, compRatio);
+            _dynamics.Configure(gateOn, gateDb, gainOn, gainDb, compOn, compDb, compRatio);
             _limiter.Configure(limOn, limDb);
         }
 
@@ -832,11 +857,12 @@ public sealed class AudioEngine : IDisposable
         }
     }
 
-    /// <summary>Noise gate (4 dB hysteresis) + compressor (RMS/peak envelope) on 48 kHz stereo float, zero allocations.</summary>
+    /// <summary>Noise gate (4 dB hysteresis) + pre-compressor Gain (-30..+48 dB) + compressor (RMS/peak envelope) on 48 kHz stereo float, zero allocations.</summary>
     private sealed class DynamicsProvider(ISampleProvider source) : ISampleProvider
     {
-        private volatile bool _gateOn, _compOn;
+        private volatile bool _gateOn, _gainOn, _compOn;
         private float _gateOpenLin = 0.01f, _gateCloseLin = 0.0063f;
+        private float _gainLin = 1f;
         private float _compThreshDb = -18f, _compSlope = 0.75f;
         private float _gateGain = 1f, _compEnv;
         private int _holdLeft;
@@ -849,11 +875,13 @@ public sealed class AudioEngine : IDisposable
         public float PostGatePeak;
         public WaveFormat WaveFormat => source.WaveFormat;
 
-        public void Configure(bool gateOn, float gateDb, bool compOn, float compDb, float compRatio)
+        public void Configure(bool gateOn, float gateDb, bool gainOn, float gainDb, bool compOn, float compDb, float compRatio)
         {
             _gateOn = gateOn;
             _gateOpenLin = MathF.Pow(10f, Math.Clamp(gateDb, -100f, 0f) / 20f);
             _gateCloseLin = MathF.Pow(10f, Math.Clamp(gateDb - 4f, -104f, -4f) / 20f);
+            _gainOn = gainOn;
+            _gainLin = gainOn ? MathF.Pow(10f, Math.Clamp(gainDb, -30f, 48f) / 20f) : 1f;
             _compOn = compOn;
             _compThreshDb = Math.Clamp(compDb, -100f, 0f);
             float ratio = Math.Clamp(compRatio, 1f, 20f);
@@ -863,14 +891,28 @@ public sealed class AudioEngine : IDisposable
         public int Read(float[] buffer, int offset, int count)
         {
             int read = source.Read(buffer, offset, count);
-            bool gateOn = _gateOn, compOn = _compOn;
+            bool gateOn = _gateOn, gainOn = _gainOn, compOn = _compOn;
+            float gainLin = gainOn ? _gainLin : 1f;
             float peak = 0f;
             if (!gateOn && !compOn)
             {
-                for (int i = 0; i < read; i++)
+                if (gainOn && MathF.Abs(gainLin - 1f) > 0.0001f)
                 {
-                    float a = MathF.Abs(buffer[offset + i]);
-                    if (a > peak) peak = a;
+                    for (int i = 0; i < read; i++)
+                    {
+                        float v = buffer[offset + i] * gainLin;
+                        buffer[offset + i] = v;
+                        float a = MathF.Abs(v);
+                        if (a > peak) peak = a;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < read; i++)
+                    {
+                        float a = MathF.Abs(buffer[offset + i]);
+                        if (a > peak) peak = a;
+                    }
                 }
                 PostGatePeak = peak;
                 return read;
@@ -890,13 +932,15 @@ public sealed class AudioEngine : IDisposable
                     gain *= _gateGain;
                 }
 
+                if (gainOn) gain *= gainLin;
+
                 float postGate = level * gain;
                 if (postGate > peak) peak = postGate;
 
                 if (compOn)
                 {
-                    float coeff = level > _compEnv ? CompAttackCoeff : CompReleaseCoeff;
-                    _compEnv = coeff * _compEnv + (1f - coeff) * level;
+                    float coeff = postGate > _compEnv ? CompAttackCoeff : CompReleaseCoeff;
+                    _compEnv = coeff * _compEnv + (1f - coeff) * postGate;
                     if (_compEnv > 1e-6f)
                     {
                         float envDb = 20f * MathF.Log10(_compEnv);
@@ -1019,7 +1063,7 @@ public sealed class AudioEngine : IDisposable
         public int Read(float[] buffer, int offset, int count)
         {
             int read = source.Read(buffer, offset, count);
-            if (!_enabled) return read;
+            if (!_enabled) { _gain = 1f; return read; }
             float ceiling = _ceiling;
             for (int i = 0; i + 1 < read; i += 2)
             {
@@ -1074,15 +1118,26 @@ public sealed class AudioEngine : IDisposable
         private float[] _last = new float[2048];
         private int _lastCount;
         public volatile bool SuppressOutput;
+        public float LastPeak { get; private set; }
         public WaveFormat WaveFormat => source.WaveFormat;
 
         public int Read(float[] buffer, int offset, int count)
         {
             int read = source.Read(buffer, offset, count);
             if (_last.Length < count) _last = new float[count];
-            if (read > 0) Array.Copy(buffer, offset, _last, 0, read);
+            float peak = 0f;
+            if (read > 0)
+            {
+                Array.Copy(buffer, offset, _last, 0, read);
+                for (int i = 0; i < read; i++)
+                {
+                    float a = MathF.Abs(buffer[offset + i]);
+                    if (a > peak) peak = a;
+                }
+            }
             if (read < count) Array.Clear(_last, read, count - read);
             _lastCount = count;
+            LastPeak = peak;
             if (SuppressOutput && read > 0) Array.Clear(buffer, offset, read);
             return read;
         }

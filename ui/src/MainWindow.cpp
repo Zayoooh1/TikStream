@@ -49,6 +49,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QSet>
 #include <QSettings>
@@ -862,6 +863,30 @@ void MainWindow::buildDocks()
         m_mixerSignature.clear();
         rebuildMixer();
         applySoon();
+    });
+    connect(m_liveChat, &LiveChat::addTtsFilterWordRequested, this, [this](const QString &suggested) {
+        QString initial = suggested.trimmed();
+        const QString prefix = m_s["ttsChatPrefix"].toString("!tts").trimmed();
+        if (!prefix.isEmpty() && initial.startsWith(prefix, Qt::CaseInsensitive))
+            initial = initial.mid(prefix.size()).trimmed();
+        bool ok = false;
+        const QString input = QInputDialog::getText(
+            this,
+            "Dodaj do filtra słów TTS",
+            "Wpisz słowo lub frazę do zablokowania w TTS (wiele słów oddziel przecinkiem):",
+            QLineEdit::Normal,
+            initial,
+            &ok);
+        if (ok && !input.trimmed().isEmpty()) {
+            const int added = addTtsFilterWords(input);
+            if (added > 0) EngineHost::instance().call("ttsSkip");
+        }
+    });
+    connect(m_liveChat, &LiveChat::blockTtsNickRequested, this, [this](const QString &nick) {
+        if (addTtsFilterWords(nick) > 0) EngineHost::instance().call("ttsSkip");
+    });
+    connect(m_liveChat, &LiveChat::openTtsFilterSettingsRequested, this, [this] {
+        openSettingsPage(QStringLiteral("TTS"));
     });
     connect(m_liveChat, &LiveChat::accountChanged, this, [this](const QString &nick) {
         m_s["tikTokUsername"] = nick;
@@ -2055,7 +2080,7 @@ QWidget *MainWindow::pageAlertBox()
     m_alertGiftVolume->setRange(0, 200);
     m_alertGiftVolume->setSingleStep(5);
     m_alertGiftVolume->setSuffix(" %");
-    m_alertGiftVolume->setToolTip("Głośność alertu Gift dla widzów na streamie (100% = 0 dB, do +18 dB).");
+    m_alertGiftVolume->setToolTip("Głośność alertu Gift dla widzów na streamie (100% = 0 dB, do +54 dB).");
     f->addRow("Gift — Widzowie (LIVE)", m_alertGiftVolume);
 
     m_alertGiftMonitorVolume = new PaddedSpinBox;
@@ -2073,7 +2098,7 @@ QWidget *MainWindow::pageAlertBox()
     m_alertFollowVolume->setRange(0, 200);
     m_alertFollowVolume->setSingleStep(5);
     m_alertFollowVolume->setSuffix(" %");
-    m_alertFollowVolume->setToolTip("Głośność alertu Follow dla widzów na streamie (100% = 0 dB, do +18 dB).");
+    m_alertFollowVolume->setToolTip("Głośność alertu Follow dla widzów na streamie (100% = 0 dB, do +54 dB).");
     f->addRow("Follow — Widzowie (LIVE)", m_alertFollowVolume);
 
     m_alertFollowMonitorVolume = new PaddedSpinBox;
@@ -2617,6 +2642,7 @@ void MainWindow::openAudioFiltersDialog(const QString &sourceId)
         addFilterItem("Noise Suppression", "noiseSuppressEnabled", src["noiseSuppressEnabled"].toBool(false));
         addFilterItem("Noise Gate", "noiseGateEnabled", src["noiseGateEnabled"].toBool(false));
     }
+    addFilterItem("Gain (Boost / Trim)", "gainEnabled", src["gainEnabled"].toBool(false));
     addFilterItem("Compressor", "compressorEnabled", src["compressorEnabled"].toBool(false));
     addFilterItem("Limiter", "limiterEnabled", src["limiterEnabled"].toBool(false));
     QListWidgetItem *duckListItem = nullptr;
@@ -2713,6 +2739,15 @@ void MainWindow::openAudioFiltersDialog(const QString &sourceId)
         fGate->addRow("Open Threshold", makeDbRow(-100, 0, qRound(src["noiseGateThresholdDb"].toDouble(-40)), "noiseGateThresholdDb", false));
         fGate->addRow("", hintLabel("Audio quieter than the threshold is smoothly muted (4 dB hysteresis, 80 ms hold)."));
         pages->addWidget(pGate);
+    }
+
+    // Gain (Boost / Trim)
+    {
+        auto *p = new QWidget;
+        auto *f = form(p);
+        f->addRow("Gain", makeDbRow(-30, 48, qRound(src["gainDb"].toDouble(0)), "gainDb", false));
+        f->addRow("", hintLabel("Boosts or attenuates signal level before Compressor and Limiter (-30 dB to +48 dB). Useful for quiet apps like Spotify, Discord, or games."));
+        pages->addWidget(p);
     }
 
     // Compressor
@@ -3377,7 +3412,8 @@ void MainWindow::rebuildMixer()
     auto volumeDbTip = [](int val) -> QString {
         if (val <= 0) return QStringLiteral("0% (-inf dB • Muted)");
         const double v = val / 100.0;
-        const double db = (v <= 1.0) ? (20.0 * std::log10(std::pow(v, 2.2))) : ((v - 1.0) * 18.0);
+        const double t = v - 1.0;
+        const double db = (v <= 1.0) ? (40.0 * std::log10(v)) : (18.0 * t + 36.0 * t * t);
         return QStringLiteral("%1% (%2%3 dB)").arg(val).arg(db >= 0.05 ? "+" : "").arg(QString::number(db, 'f', 1));
     };
 
@@ -3688,10 +3724,12 @@ void MainWindow::rebuildMixer()
         }
         slider->setObjectName("volume");
         slider->setValue(std::clamp(qRound(m_s.value(volKey).toDouble(1.0) * 100.0), 0, 200));
+        slider->setToolTip(volumeDbTip(slider->value()));
         auto *pct = new QLabel(QString("%1%").arg(slider->value()));
         pct->setObjectName("channelPct");
         pct->setFixedWidth(40);
         pct->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        pct->setToolTip(volumeDbTip(slider->value()));
         row->addWidget(mute);
         if (!m_mixerVertical) row->addWidget(slider, 1);
         else row->addStretch(1);
@@ -4095,7 +4133,15 @@ void MainWindow::handleGiftTtsAndSoundboard(const QString &user, const QString &
         if (diamonds >= minD) {
             const QString gLabel = giftName.isEmpty() ? detail : (count > 1 ? QStringLiteral("%1 razy %2").arg(giftName).arg(count) : giftName);
             const QString msg = QStringLiteral("%1 wysłał %2").arg(user, gLabel).left(std::clamp(m_s["ttsMaxChars"].toInt(140), 20, 500));
-            EngineHost::instance().call("ttsSpeak", QJsonObject{{"text", msg}, {"priority", false}});
+            QJsonArray filterTexts;
+            if (!user.trimmed().isEmpty()) filterTexts.append(user);
+            if (!giftName.trimmed().isEmpty()) filterTexts.append(giftName);
+            if (!detail.trimmed().isEmpty()) filterTexts.append(detail);
+            EngineHost::instance().call("ttsSpeak", QJsonObject{
+                {"text", msg},
+                {"priority", false},
+                {"filterTexts", filterTexts},
+            });
         }
     }
 
@@ -4132,7 +4178,11 @@ void MainWindow::handleFollowTts(const QString &user)
 {
     if (!m_s["ttsEnabled"].toBool(false) || m_s["ttsMuted"].toBool(false) || !m_s["ttsOnFollow"].toBool(false)) return;
     const QString msg = QStringLiteral("Dzięki za follow %1").arg(user).left(std::clamp(m_s["ttsMaxChars"].toInt(140), 20, 500));
-    EngineHost::instance().call("ttsSpeak", QJsonObject{{"text", msg}, {"priority", false}});
+    EngineHost::instance().call("ttsSpeak", QJsonObject{
+        {"text", msg},
+        {"priority", false},
+        {"filterTexts", QJsonArray{user}},
+    });
 }
 
 void MainWindow::handleChatTts(const QString &, const QString &user, const QString &text)
@@ -4153,11 +4203,48 @@ void MainWindow::handleChatTts(const QString &, const QString &user, const QStri
     if (nowMs - m_lastChatTtsMs < cooldownMs) return;
     if (body.compare(m_lastChatTtsText, Qt::CaseInsensitive) == 0 && nowMs - m_lastChatTtsMs < 30000) return;
 
-    m_lastChatTtsMs = nowMs;
-    m_lastChatTtsText = body;
     const int maxChars = std::clamp(m_s["ttsMaxChars"].toInt(140), 20, 500);
     const QString msg = QStringLiteral("%1 pisze: %2").arg(user, body).left(maxChars);
-    EngineHost::instance().call("ttsSpeak", QJsonObject{{"text", msg}, {"priority", false}});
+    const QJsonObject res = EngineHost::instance().callObj("ttsSpeak", QJsonObject{
+        {"text", msg},
+        {"priority", false},
+        {"filterTexts", QJsonArray{user, body}},
+    });
+    if (res["blocked"].toBool(false) || !res["enqueued"].toBool(true)) return;
+    m_lastChatTtsMs = nowMs;
+    m_lastChatTtsText = body;
+}
+
+int MainWindow::addTtsFilterWords(const QString &rawWords)
+{
+    QJsonArray words = m_s.value("ttsFilterWords").toArray();
+    const QStringList parts = rawWords.split(QRegularExpression(QStringLiteral("[,;\\r\\n]+")), Qt::SkipEmptyParts);
+    int added = 0;
+    for (QString part : parts) {
+        part = part.trimmed();
+        if (part.isEmpty()) continue;
+        bool exists = false;
+        for (const auto &wv : words) {
+            if (wv.toString().compare(part, Qt::CaseInsensitive) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) continue;
+        words.append(part);
+        ++added;
+    }
+    if (added > 0) {
+        m_s["ttsFilterWords"] = words;
+        if (!m_s.contains("ttsFilterEnabled")) m_s["ttsFilterEnabled"] = true;
+        pushSettings();
+        if (m_stMsg) {
+            m_stMsg->setText(added == 1
+                ? QStringLiteral("Dodano słowo do filtra TTS (łącznie: %1)").arg(words.size())
+                : QStringLiteral("Dodano %1 słów do filtra TTS (łącznie: %2)").arg(added).arg(words.size()));
+        }
+    }
+    return added;
 }
 
 void MainWindow::triggerAlert(const QString &kind, const QString &user, const QString &detail)
@@ -5503,8 +5590,14 @@ void MainWindow::saveReplay()
 
 void MainWindow::openSettings()
 {
+    openSettingsPage({});
+}
+
+void MainWindow::openSettingsPage(const QString &pageTitle)
+{
     m_audioDevices = EngineHost::instance().callObj("listAudioDevices");
     SettingsDialog dlg(m_s, m_audioDevices, m_streaming || m_recording || m_replayActive, this);
+    if (!pageTitle.isEmpty()) dlg.selectPage(pageTitle);
     connect(&dlg, &SettingsDialog::checkForUpdatesRequested, this, [this] { checkForUpdates(true); });
     connect(&dlg, &SettingsDialog::applied, this, [this](const QJsonObject &s) {
         m_s = s;

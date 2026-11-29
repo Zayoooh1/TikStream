@@ -62,6 +62,7 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
         {
             while (!stop.IsCancellationRequested)
             {
+                bool immediateRetry = false;
                 var pids = FindPidsByName(executable);
                 if (pids.Count > 0)
                 {
@@ -75,7 +76,7 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
                         var app = SelectTargetProcess(apps.ToArray());
                         if (app != null)
                         {
-                            try { Record(app, stop); }
+                            try { immediateRetry = Record(app, stop); }
                             catch (Exception ex) when (!stop.IsCancellationRequested &&
                                 ex is COMException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception)
                             {
@@ -87,7 +88,7 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
                     }
                     finally { foreach (var app in apps) app.Dispose(); }
                 }
-                stop.WaitHandle.WaitOne(2500);
+                if (!immediateRetry) stop.WaitHandle.WaitOne(2500);
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -95,7 +96,7 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
         RecordingStopped?.Invoke(this, new StoppedEventArgs());
     }
 
-    private void Record(Process app, CancellationToken stop)
+    private bool Record(Process app, CancellationToken stop)
     {
         var completion = new Activation();
         var parameters = new ProcessActivation { Type = 1, Pid = (uint)app.Id };
@@ -114,11 +115,27 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
         byte[] buffer = [];
         float[] surround = [], stereo = [];
         Marshal.ThrowExceptionForHR(nativeClient.Start());
+        long lastAudioTick = Stopwatch.GetTimestamp();
+        long lastSessionCheckTick = lastAudioTick;
+        long checkIntervalTicks = Stopwatch.Frequency * 3;
+        uint currentPid = (uint)app.Id;
+        bool switched = false;
         try
         {
             while (!stop.IsCancellationRequested && !app.HasExited)
             {
-                if (WaitHandle.WaitAny(waits, 500) != 1) continue;
+                if (WaitHandle.WaitAny(waits, 500) != 1)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    if (now - lastAudioTick >= checkIntervalTicks && now - lastSessionCheckTick >= checkIntervalTicks)
+                    {
+                        lastSessionCheckTick = now;
+                        uint activePid = FindActiveSessionPid(executable);
+                        if (activePid != 0 && activePid != currentPid) { switched = true; break; }
+                    }
+                    continue;
+                }
+                bool gotAudio = false;
                 while (!stop.IsCancellationRequested && capture.GetNextPacketSize() > 0)
                 {
                     var pointer = capture.GetBuffer(out int frames, out var flags);
@@ -144,11 +161,54 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
                         }
                     }
                     finally { capture.ReleaseBuffer(frames); }
-                    if (!silent) DataAvailable?.Invoke(this, new WaveInEventArgs(buffer, bytes));
+                    if (!silent)
+                    {
+                        gotAudio = true;
+                        DataAvailable?.Invoke(this, new WaveInEventArgs(buffer, bytes));
+                    }
+                }
+                if (gotAudio) lastAudioTick = Stopwatch.GetTimestamp();
+                else
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    if (now - lastAudioTick >= checkIntervalTicks && now - lastSessionCheckTick >= checkIntervalTicks)
+                    {
+                        lastSessionCheckTick = now;
+                        uint activePid = FindActiveSessionPid(executable);
+                        if (activePid != 0 && activePid != currentPid) { switched = true; break; }
+                    }
                 }
             }
         }
         finally { nativeClient.Stop(); }
+        return switched;
+    }
+
+    private static uint FindActiveSessionPid(string exeName)
+    {
+        var pids = FindPidsByName(exeName);
+        if (pids.Count <= 1) return 0;
+        var pidSet = new HashSet<uint>(pids.Select(p => (uint)p));
+        try
+        {
+            using var en = new MMDeviceEnumerator();
+            foreach (var dev in en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            {
+                using (dev)
+                {
+                    var sessions = dev.AudioSessionManager.Sessions;
+                    for (int i = 0; i < sessions.Count; i++)
+                    {
+                        var s = sessions[i];
+                        uint pid = s.GetProcessID;
+                        if (pidSet.Contains(pid) && s.State == AudioSessionState.AudioSessionStateActive)
+                            return pid;
+                    }
+                }
+            }
+        }
+        catch { }
+        return 0;
     }
 
     private static Process? SelectTargetProcess(Process[] apps)
@@ -183,7 +243,19 @@ internal sealed unsafe class ApplicationAudioCapture(string executable) : IWaveI
             var match = apps.FirstOrDefault(p => (uint)p.Id == chosen);
             if (match != null) return match;
         }
-        return apps.FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero) ?? apps.FirstOrDefault();
+        // Fallback when no audio session exists yet: prefer the oldest (root) process so PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE covers all children (e.g. Spotify/Discord/Chrome).
+        Process? oldest = null;
+        DateTime oldestTime = DateTime.MaxValue;
+        foreach (var p in apps)
+        {
+            try
+            {
+                var st = p.StartTime;
+                if (st < oldestTime) { oldestTime = st; oldest = p; }
+            }
+            catch { }
+        }
+        return oldest ?? apps.FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero) ?? apps.FirstOrDefault();
     }
 
     private static void Downmix(float[] input, float[] output, int frames)

@@ -21,7 +21,13 @@ public sealed class TtsService : IDisposable
 {
     public const int MaxQueueSize = 20;
 
-    private sealed record TtsItem(string Text, string? ProviderOverride, string? VoiceOverride, float? RateOverride);
+    private sealed record TtsItem(
+        string Text,
+        string? ProviderOverride,
+        string? VoiceOverride,
+        float? RateOverride,
+        string[]? FilterTexts,
+        bool BypassFilter);
 
     private static readonly HttpClient Http = CreateHttpClient();
 
@@ -57,6 +63,7 @@ public sealed class TtsService : IDisposable
     private volatile string _provider = "google";
     private volatile string _voiceId = "";
     private volatile float _rate = 1.0f;
+    private volatile TtsWordFilter _filter = TtsWordFilter.Empty;
 
     public TtsService(AudioEngine audio)
     {
@@ -84,6 +91,16 @@ public sealed class TtsService : IDisposable
         _provider = NormalizeProvider(s.TtsProvider);
         _voiceId = s.TtsVoice ?? "";
         _rate = Math.Clamp(s.TtsRate <= 0f ? 1.0f : s.TtsRate, 0.5f, 2.0f);
+        _filter = TtsWordFilter.Create(s.TtsFilterEnabled, s.TtsFilterSmartMatch, s.TtsFilterWords);
+    }
+
+    public bool IsBlocked(string? text, IReadOnlyList<string>? filterTexts = null)
+    {
+        var filter = _filter;
+        if (!filter.Enabled || filter.Count == 0) return false;
+        if (filterTexts != null && filterTexts.Count > 0)
+            return filter.IsAnyBlocked(filterTexts);
+        return filter.IsBlocked(text);
     }
 
     public static List<TtsVoiceInfo> ListVoices(string? provider = null)
@@ -102,10 +119,35 @@ public sealed class TtsService : IDisposable
         return list;
     }
 
-    public void Enqueue(string text, bool priority = false, string? providerOverride = null, string? voiceOverride = null, float? rateOverride = null)
+    public bool Enqueue(
+        string text,
+        bool priority = false,
+        string? providerOverride = null,
+        string? voiceOverride = null,
+        float? rateOverride = null,
+        string[]? filterTexts = null,
+        bool bypassFilter = false)
+        => Enqueue(text, out _, priority, providerOverride, voiceOverride, rateOverride, filterTexts, bypassFilter);
+
+    public bool Enqueue(
+        string text,
+        out bool blocked,
+        bool priority = false,
+        string? providerOverride = null,
+        string? voiceOverride = null,
+        float? rateOverride = null,
+        string[]? filterTexts = null,
+        bool bypassFilter = false)
     {
-        if (string.IsNullOrWhiteSpace(text)) return;
-        var item = new TtsItem(text.Trim(), providerOverride, voiceOverride, rateOverride);
+        blocked = false;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (!bypassFilter && IsBlocked(text, filterTexts))
+        {
+            blocked = true;
+            Log.Info("TTS message skipped by word filter.");
+            return false;
+        }
+        var item = new TtsItem(text.Trim(), providerOverride, voiceOverride, rateOverride, filterTexts, bypassFilter);
         lock (_queueLock)
         {
             if (priority)
@@ -120,6 +162,7 @@ public sealed class TtsService : IDisposable
             }
         }
         try { _signal.Release(); } catch { }
+        return true;
     }
 
     public void SkipCurrent()
@@ -155,6 +198,11 @@ public sealed class TtsService : IDisposable
                     }
                 }
                 if (item == null || string.IsNullOrWhiteSpace(item.Text)) continue;
+                if (!item.BypassFilter && IsBlocked(item.Text, item.FilterTexts))
+                {
+                    Log.Info("Queued TTS message skipped by updated word filter.");
+                    continue;
+                }
 
                 using var uttCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
                 _utteranceCts = uttCts;

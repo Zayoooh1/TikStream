@@ -574,7 +574,7 @@ QMessageBox {
     border: 1px solid #343747;
     border-radius: 12px;
 }
-#existingList {
+#existingList, #ttsFilterList {
     background: #14151b;
     border: 1px solid #2f3240;
     border-radius: 8px;

@@ -103,13 +103,15 @@ public sealed record SourceDef
     public bool AlertOnGift { get; set; } = true;
     public bool AlertOnFollow { get; set; } = true;
 
-    // audio filters (noise suppression, noise gate, compressor, limiter, sync offset)
+    // audio filters (noise suppression, noise gate, gain, compressor, limiter, sync offset)
     public int SyncOffsetMs { get; set; }
     public bool NoiseSuppressEnabled { get; set; }
     public string NoiseSuppressMethod { get; set; } = "rnnoise"; // "rnnoise" | "speex"
     public int NoiseSuppressLevelDb { get; set; } = -30;
     public bool NoiseGateEnabled { get; set; }
     public float NoiseGateThresholdDb { get; set; } = -40f;
+    public bool GainEnabled { get; set; }
+    public float GainDb { get; set; } = 0f;
     public bool CompressorEnabled { get; set; }
     public float CompressorThresholdDb { get; set; } = -18f;
     public float CompressorRatio { get; set; } = 4f;
@@ -296,6 +298,9 @@ public sealed class AppSettings
     public string TtsChatPrefix { get; set; } = "!tts";
     public int TtsCooldownSec { get; set; } = 5;
     public int TtsMaxChars { get; set; } = 140;
+    public bool TtsFilterEnabled { get; set; } = true;
+    public bool TtsFilterSmartMatch { get; set; } = true;
+    public List<string> TtsFilterWords { get; set; } = new();
 
     // ---------- Native Soundboard ----------
     public List<SoundboardPad> SoundboardPads { get; set; } = new();
@@ -489,6 +494,25 @@ public sealed class AppSettings
             }
         }
         NormalizeVideo();
+        NormalizeTtsFilter();
+    }
+
+    public void NormalizeTtsFilter()
+    {
+        if (TtsFilterWords == null)
+        {
+            TtsFilterWords = new();
+            return;
+        }
+        var cleaned = new List<string>(TtsFilterWords.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in TtsFilterWords)
+        {
+            var trimmed = (w ?? "").Trim();
+            if (trimmed.Length == 0 || !seen.Add(trimmed)) continue;
+            cleaned.Add(trimmed);
+        }
+        TtsFilterWords = cleaned;
     }
 
     public void NormalizeVideo()

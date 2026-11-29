@@ -6,6 +6,7 @@
 
 class QListWidget;
 class QStackedWidget;
+class QLabel;
 class QLineEdit;
 class QSpinBox;
 class QComboBox;
@@ -19,10 +20,14 @@ class SettingsDialog : public QDialog
 public:
     SettingsDialog(const QJsonObject &settings, const QJsonObject &audioDevices, bool live, QWidget *parent = nullptr);
     QJsonObject result() const;
+    void selectPage(const QString &title);
 
 signals:
     void applied(const QJsonObject &settings);
     void checkForUpdatesRequested();
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     QWidget *pageGeneral();
@@ -35,6 +40,9 @@ private:
     QWidget *pageAdvanced();
     void addPage(const QString &title, const QString &icon, QWidget *page);
     void markDirty();
+    void addTtsFilterWordsFromInput();
+    void removeSelectedTtsFilterWords();
+    void updateTtsFilterUi();
     template <typename W> W *track(W *w);
 
     QJsonObject m_s;
@@ -68,9 +76,13 @@ private:
     QComboBox *m_desktopDev = nullptr, *m_micDev = nullptr;
     // tts
     QCheckBox *m_ttsEnabled = nullptr, *m_ttsOnGift = nullptr, *m_ttsOnFollow = nullptr, *m_ttsOnChat = nullptr;
+    QCheckBox *m_ttsFilterEnabled = nullptr, *m_ttsFilterSmartMatch = nullptr;
     QComboBox *m_ttsProvider = nullptr, *m_ttsVoice = nullptr, *m_ttsMonitor = nullptr;
     QSpinBox *m_ttsRate = nullptr, *m_ttsVolume = nullptr, *m_ttsMonitorVolume = nullptr, *m_ttsGiftMinDiamonds = nullptr, *m_ttsCooldown = nullptr, *m_ttsMaxChars = nullptr;
-    QLineEdit *m_ttsChatPrefix = nullptr;
+    QLineEdit *m_ttsChatPrefix = nullptr, *m_ttsFilterInput = nullptr;
+    QListWidget *m_ttsFilterList = nullptr;
+    QLabel *m_ttsFilterCount = nullptr;
+    QPushButton *m_ttsFilterRemoveBtn = nullptr, *m_ttsFilterClearBtn = nullptr;
     // hotkeys
     QHash<QString, QKeySequenceEdit *> m_hotkeys;
     // advanced

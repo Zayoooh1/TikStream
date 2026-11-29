@@ -13,6 +13,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QKeySequenceEdit>
 #include <QLabel>
 #include <QLineEdit>
@@ -21,6 +22,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QScrollArea>
 #include <QSlider>
@@ -183,10 +185,110 @@ SettingsDialog::SettingsDialog(const QJsonObject &settings, const QJsonObject &a
     m_apply = buttons->addButton("Apply", QDialogButtonBox::ApplyRole);
     ok->setObjectName("primary");
     m_apply->setEnabled(false);
-    connect(ok, &QPushButton::clicked, this, [this] { emit applied(result()); accept(); });
+    connect(ok, &QPushButton::clicked, this, [this] {
+        addTtsFilterWordsFromInput();
+        emit applied(result());
+        accept();
+    });
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
-    connect(m_apply, &QPushButton::clicked, this, [this] { emit applied(result()); m_apply->setEnabled(false); });
+    connect(m_apply, &QPushButton::clicked, this, [this] {
+        addTtsFilterWordsFromInput();
+        emit applied(result());
+        m_apply->setEnabled(false);
+    });
     root->addWidget(buttons);
+}
+
+void SettingsDialog::selectPage(const QString &title)
+{
+    if (!m_nav || title.isEmpty()) return;
+    for (int i = 0; i < m_nav->count(); ++i) {
+        if (m_nav->item(i)->text().compare(title, Qt::CaseInsensitive) == 0) {
+            m_nav->setCurrentRow(i);
+            return;
+        }
+    }
+}
+
+bool SettingsDialog::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::KeyPress) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (watched == m_ttsFilterInput && (ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter)) {
+            addTtsFilterWordsFromInput();
+            return true;
+        }
+        if (watched == m_ttsFilterList && (ke->key() == Qt::Key_Delete || ke->key() == Qt::Key_Backspace)) {
+            removeSelectedTtsFilterWords();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
+void SettingsDialog::addTtsFilterWordsFromInput()
+{
+    if (!m_ttsFilterInput || !m_ttsFilterList) return;
+    const QString raw = m_ttsFilterInput->text();
+    if (raw.trimmed().isEmpty()) return;
+
+    const QStringList parts = raw.split(QRegularExpression(QStringLiteral("[,;\\r\\n]+")), Qt::SkipEmptyParts);
+    bool addedAny = false;
+    QListWidgetItem *lastExisting = nullptr;
+    for (QString part : parts) {
+        part = part.trimmed();
+        if (part.isEmpty()) continue;
+
+        QListWidgetItem *existing = nullptr;
+        for (int i = 0; i < m_ttsFilterList->count(); ++i) {
+            if (m_ttsFilterList->item(i)->text().compare(part, Qt::CaseInsensitive) == 0) {
+                existing = m_ttsFilterList->item(i);
+                break;
+            }
+        }
+        if (existing) {
+            lastExisting = existing;
+            continue;
+        }
+        auto *item = new QListWidgetItem(part, m_ttsFilterList);
+        m_ttsFilterList->scrollToItem(item);
+        addedAny = true;
+    }
+
+    m_ttsFilterInput->clear();
+    if (addedAny) {
+        updateTtsFilterUi();
+        markDirty();
+    } else if (lastExisting) {
+        m_ttsFilterList->setCurrentItem(lastExisting);
+        m_ttsFilterList->scrollToItem(lastExisting);
+    }
+}
+
+void SettingsDialog::removeSelectedTtsFilterWords()
+{
+    if (!m_ttsFilterList) return;
+    const auto selected = m_ttsFilterList->selectedItems();
+    if (selected.isEmpty()) return;
+    for (QListWidgetItem *item : selected)
+        delete m_ttsFilterList->takeItem(m_ttsFilterList->row(item));
+    updateTtsFilterUi();
+    markDirty();
+}
+
+void SettingsDialog::updateTtsFilterUi()
+{
+    if (!m_ttsFilterList) return;
+    const int n = m_ttsFilterList->count();
+    if (m_ttsFilterCount) {
+        m_ttsFilterCount->setText(n == 0
+            ? QStringLiteral("Lista pusta — brak zablokowanych słów")
+            : QStringLiteral("Zablokowanych pozycji: %1").arg(n));
+    }
+    if (m_ttsFilterRemoveBtn)
+        m_ttsFilterRemoveBtn->setEnabled(!m_ttsFilterList->selectedItems().isEmpty());
+    if (m_ttsFilterClearBtn)
+        m_ttsFilterClearBtn->setEnabled(n > 0);
 }
 
 void SettingsDialog::addPage(const QString &title, const QString &icon, QWidget *p)
@@ -1009,6 +1111,7 @@ QWidget *SettingsDialog::pageTts()
         EngineHost::instance().call("ttsSpeak", QJsonObject{
             {"text", sample},
             {"priority", true},
+            {"bypassFilter", true},
             {"provider", prov},
             {"voice", voice},
             {"rate", rate},
@@ -1057,6 +1160,68 @@ QWidget *SettingsDialog::pageTts()
     m_ttsMaxChars->setRange(20, 500);
     m_ttsMaxChars->setValue(m_s["ttsMaxChars"].toInt(140));
     f2->addRow("Maks. znaków", m_ttsMaxChars);
+
+    QFormLayout *f3;
+    v->addWidget(card(w, &f3, "Filtr słów TTS",
+        "Wiadomości z czatu oraz nicki zawierające dodane słowa lub frazy zostaną automatycznie pominięte przez TTS. Domyślnie lista jest pusta."));
+
+    m_ttsFilterEnabled = track(new QCheckBox("Włącz filtr słów TTS"));
+    m_ttsFilterEnabled->setChecked(m_s.value("ttsFilterEnabled").toBool(true));
+    f3->addRow("", m_ttsFilterEnabled);
+
+    m_ttsFilterSmartMatch = track(new QCheckBox("Ochrona przed omijaniem (polskie znaki, leetspeak, kropki/spacje)"));
+    m_ttsFilterSmartMatch->setChecked(m_s.value("ttsFilterSmartMatch").toBool(true));
+    m_ttsFilterSmartMatch->setToolTip("Ignoruje wielkość liter i polskie znaki (ą/ć/ę/ł/ń/ó/ś/ź/ż), znaki między literami (np. s.ł.o.w.o, s ł o w o), cyfry zamiast liter (np. 3→e, 0→o), powtórzone litery oraz ukryte znaki Unicode.");
+    f3->addRow("", m_ttsFilterSmartMatch);
+
+    auto *addFilterRow = new QHBoxLayout;
+    m_ttsFilterInput = new QLineEdit;
+    m_ttsFilterInput->setPlaceholderText("Wpisz słowo lub frazę (wiele oddziel przecinkiem)…");
+    m_ttsFilterInput->installEventFilter(this);
+    connect(m_ttsFilterInput, &QLineEdit::textChanged, this, [this](const QString &t) {
+        if (!t.trimmed().isEmpty()) markDirty();
+    });
+    auto *addFilterBtn = new QPushButton("Dodaj");
+    addFilterBtn->setObjectName("primary");
+    addFilterBtn->setCursor(Qt::PointingHandCursor);
+    connect(addFilterBtn, &QPushButton::clicked, this, &SettingsDialog::addTtsFilterWordsFromInput);
+    addFilterRow->addWidget(m_ttsFilterInput, 1);
+    addFilterRow->addWidget(addFilterBtn);
+    f3->addRow("Dodaj słowo / frazę", addFilterRow);
+
+    m_ttsFilterList = new QListWidget;
+    m_ttsFilterList->setObjectName("ttsFilterList");
+    m_ttsFilterList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_ttsFilterList->setMinimumHeight(130);
+    m_ttsFilterList->setMaximumHeight(220);
+    m_ttsFilterList->installEventFilter(this);
+    const QJsonArray savedFilterWords = m_s.value("ttsFilterWords").toArray();
+    for (const auto &wv : savedFilterWords) {
+        const QString word = wv.toString().trimmed();
+        if (!word.isEmpty()) m_ttsFilterList->addItem(word);
+    }
+    f3->addRow("Zablokowane słowa", m_ttsFilterList);
+
+    auto *filterActions = new QHBoxLayout;
+    m_ttsFilterRemoveBtn = new QPushButton("Usuń zaznaczone");
+    m_ttsFilterRemoveBtn->setCursor(Qt::PointingHandCursor);
+    m_ttsFilterClearBtn = new QPushButton("Wyczyść listę");
+    m_ttsFilterClearBtn->setCursor(Qt::PointingHandCursor);
+    m_ttsFilterCount = hint("");
+    connect(m_ttsFilterRemoveBtn, &QPushButton::clicked, this, &SettingsDialog::removeSelectedTtsFilterWords);
+    connect(m_ttsFilterClearBtn, &QPushButton::clicked, this, [this] {
+        if (!m_ttsFilterList || m_ttsFilterList->count() == 0) return;
+        m_ttsFilterList->clear();
+        updateTtsFilterUi();
+        markDirty();
+    });
+    connect(m_ttsFilterList, &QListWidget::itemSelectionChanged, this, &SettingsDialog::updateTtsFilterUi);
+    filterActions->addWidget(m_ttsFilterRemoveBtn);
+    filterActions->addWidget(m_ttsFilterClearBtn);
+    filterActions->addStretch(1);
+    filterActions->addWidget(m_ttsFilterCount);
+    f3->addRow("", filterActions);
+    updateTtsFilterUi();
 
     return scrollPage(w, v);
 }
@@ -1224,5 +1389,15 @@ QJsonObject SettingsDialog::result() const
     s["ttsChatPrefix"] = m_ttsChatPrefix->text().trimmed();
     s["ttsCooldownSec"] = m_ttsCooldown->value();
     s["ttsMaxChars"] = m_ttsMaxChars->value();
+    s["ttsFilterEnabled"] = m_ttsFilterEnabled->isChecked();
+    s["ttsFilterSmartMatch"] = m_ttsFilterSmartMatch->isChecked();
+    QJsonArray filterWords;
+    if (m_ttsFilterList) {
+        for (int i = 0; i < m_ttsFilterList->count(); ++i) {
+            const QString w = m_ttsFilterList->item(i)->text().trimmed();
+            if (!w.isEmpty()) filterWords.append(w);
+        }
+    }
+    s["ttsFilterWords"] = filterWords;
     return s;
 }

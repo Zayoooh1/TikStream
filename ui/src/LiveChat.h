@@ -58,6 +58,9 @@ signals:
     void chatMessageReceived(const QString &platform, const QString &user, const QString &text);
     void ttsSkipRequested();
     void ttsMuteToggled(bool muted);
+    void addTtsFilterWordRequested(const QString &suggestedText);
+    void blockTtsNickRequested(const QString &nick);
+    void openTtsFilterSettingsRequested();
 
 protected:
     void showEvent(QShowEvent *event) override;

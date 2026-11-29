@@ -117,6 +117,7 @@ public static unsafe class NativeApi
                 s.TikTokSessionProtected = _settings.TikTokSessionProtected;
                 if (s.Scenes.Count == 0) s.Scenes = _settings.Scenes; // guard against empty state
                 s.NormalizeVideo();
+                s.NormalizeTtsFilter();
                 Engine().ApplySettings(s, _settings);
                 _settings = s;
                 ScheduleSave();
@@ -470,10 +471,22 @@ public static unsafe class NativeApi
                 float? streamVol = j["volume"] != null ? j["volume"]!.GetValue<float>() : null;
                 float? monVol = j["monitorVolume"] != null ? j["monitorVolume"]!.GetValue<float>() : null;
                 var monMode = j["monitorMode"]?.GetValue<string>();
+                var bypassFilter = j["bypassFilter"]?.GetValue<bool>() ?? false;
+                string[]? filterTexts = null;
+                if (j["filterTexts"] is JsonArray ftArr && ftArr.Count > 0)
+                {
+                    var list = new List<string>(ftArr.Count);
+                    foreach (var n in ftArr)
+                    {
+                        var val = n?.GetValue<string>();
+                        if (!string.IsNullOrWhiteSpace(val)) list.Add(val);
+                    }
+                    if (list.Count > 0) filterTexts = list.ToArray();
+                }
                 if (streamVol.HasValue || monVol.HasValue || !string.IsNullOrEmpty(monMode))
                     Engine().Audio.SetTtsPreviewGains(streamVol, monVol, monMode);
-                Engine().Tts.Enqueue(text, priority, provider, voice, rate);
-                return Ok();
+                bool enqueued = Engine().Tts.Enqueue(text, out bool blocked, priority, provider, voice, rate, filterTexts, bypassFilter);
+                return Ok(new { ok = true, enqueued, blocked });
             }
 
             case "ttsSkip":

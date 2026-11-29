@@ -17,6 +17,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QLocale>
+#include <QMenu>
 #include <QNetworkReply>
 #include <QPainter>
 #include <QPainterPath>
@@ -596,8 +597,29 @@ LiveChat::LiveChat(QWidget *parent) : QWidget(parent)
     m_messages->setResizeMode(QListView::Adjust);
     m_messages->setTextElideMode(Qt::ElideNone);
     m_messages->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_messages->setContextMenuPolicy(Qt::CustomContextMenu);
     m_messages->installEventFilter(this);
     m_messages->viewport()->installEventFilter(this);
+    connect(m_messages, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QListWidgetItem *item = m_messages->itemAt(pos);
+        QMenu menu(this);
+        if (item) {
+            const QString nick = item->data(RoleNick).toString().trimmed();
+            const QString body = item->data(RoleBody).toString().trimmed();
+            if (!body.isEmpty()) {
+                auto *actWord = menu.addAction("Dodaj słowo/frazę do filtra TTS…");
+                connect(actWord, &QAction::triggered, this, [this, body] { emit addTtsFilterWordRequested(body); });
+            }
+            if (!nick.isEmpty()) {
+                auto *actNick = menu.addAction(QStringLiteral("Zablokuj nick w TTS (%1)").arg(nick.left(32)));
+                connect(actNick, &QAction::triggered, this, [this, nick] { emit blockTtsNickRequested(nick); });
+            }
+            menu.addSeparator();
+        }
+        auto *actOpen = menu.addAction("Zarządzaj filtrem słów TTS…");
+        connect(actOpen, &QAction::triggered, this, &LiveChat::openTtsFilterSettingsRequested);
+        menu.exec(m_messages->viewport()->mapToGlobal(pos));
+    });
     installEventFilter(this);
     m_connection = new QPushButton("Pause", this);
     auto *refresh = new QPushButton("Refresh", this);
