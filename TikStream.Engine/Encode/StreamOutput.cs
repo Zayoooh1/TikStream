@@ -82,9 +82,22 @@ public sealed unsafe class StreamOutput : IDisposable
         if (!_running) return;
         var clone = ffmpeg.av_packet_clone(pkt);
         if (clone == null) return;
-        if (clone->stream_index == VideoIndex) Interlocked.Increment(ref _queuedVideo);
+        bool isVideo = clone->stream_index == VideoIndex;
+        if (isVideo) Interlocked.Increment(ref _queuedVideo);
         try { _queue.Add((IntPtr)clone); }
-        catch (InvalidOperationException) { ffmpeg.av_packet_free(&clone); } // output already closing
+        catch (InvalidOperationException)
+        {
+            if (isVideo) Interlocked.Decrement(ref _queuedVideo);
+            ffmpeg.av_packet_free(&clone); // output already closing
+        }
+    }
+
+    private bool TryTakePacket(out IntPtr p, int timeoutMs = 0)
+    {
+        bool ok = timeoutMs > 0 ? _queue.TryTake(out p, timeoutMs) : _queue.TryTake(out p);
+        if (ok && ((AVPacket*)p)->stream_index == VideoIndex)
+            Interlocked.Decrement(ref _queuedVideo);
+        return ok;
     }
 
     private bool Open()
@@ -140,6 +153,8 @@ public sealed unsafe class StreamOutput : IDisposable
         }
 
         AVDictionary* mo = null;
+        if (_isNetwork && fmtName == "flv")
+            ffmpeg.av_dict_set(&mo, "flvflags", "no_duration_filesize", 0);
         if (!_isNetwork) ffmpeg.av_dict_set(&mo, "flush_packets", "1", 0);
         // Fragmented MP4: remains playable even if the app crashes
         if (_url.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) ffmpeg.av_dict_set(&mo, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
@@ -173,9 +188,12 @@ public sealed unsafe class StreamOutput : IDisposable
     private void Run()
     {
         bool waitKey = true;
+        bool hasOffset = false;
         long offsetUs = 0;
         var us = new AVRational { num = 1, den = 1_000_000 };
         var nextAttempt = DateTime.MinValue;
+        var lastCongestionLog = DateTime.MinValue;
+        int maxQueuedVideo = Math.Max(120, _fps * 5); // allow up to 5 s of transient network jitter before dropping
 
         while (_running || _queue.Count > 0)
         {
@@ -186,7 +204,7 @@ public sealed unsafe class StreamOutput : IDisposable
                 {
                     if (Open())
                     {
-                        waitKey = true; _attempts = 0;
+                        waitKey = true; hasOffset = false; _attempts = 0;
                         _requestKeyframe();
                     }
                     else
@@ -198,23 +216,28 @@ public sealed unsafe class StreamOutput : IDisposable
                         Status += $" — attempt {_attempts}/{_opt.MaxRetries}";
                     }
                 }
-                // disconnected: drain queue so memory does not grow
-                while (_queue.TryTake(out var junk)) FreePacket(junk, countDrop: true);
+                // disconnected: drain queue so memory does not grow (TryTakePacket keeps _queuedVideo accurate)
+                while (TryTakePacket(out var junk)) FreePacket(junk, countDrop: true);
                 Thread.Sleep(100);
                 continue;
             }
 
-            if (!_queue.TryTake(out var p, 200)) continue;
+            if (!TryTakePacket(out var p, 200)) continue;
             var pkt = (AVPacket*)p;
             bool isVideo = pkt->stream_index == VideoIndex;
-            if (isVideo) Interlocked.Decrement(ref _queuedVideo);
 
-            // Network congestion: >3 s of video queued -> drop backlog and wait for fresh keyframe
-            if (_isNetwork && Volatile.Read(ref _queuedVideo) > _fps * 3)
+            // Network congestion: >5 s of video queued -> drop backlog and wait for fresh keyframe without resetting RTMP timestamps
+            if (_isNetwork && Volatile.Read(ref _queuedVideo) > maxQueuedVideo)
             {
-                Log.Warn($"Output '{_name}': network congestion, dropping queued frames");
+                int droppedNow = 1;
                 FreePacket(p, true);
-                while (_queue.TryTake(out var junk)) FreePacket(junk, true);
+                while (TryTakePacket(out var junk)) { FreePacket(junk, true); droppedNow++; }
+                var now = DateTime.UtcNow;
+                if ((now - lastCongestionLog).TotalSeconds >= 3)
+                {
+                    lastCongestionLog = now;
+                    Log.Warn($"Output '{_name}': network congestion, dropped {droppedNow} queued packets — resuming on next keyframe");
+                }
                 waitKey = true;
                 _requestKeyframe();
                 continue;
@@ -224,7 +247,11 @@ public sealed unsafe class StreamOutput : IDisposable
             {
                 if (isVideo && (pkt->flags & ffmpeg.AV_PKT_FLAG_KEY) != 0)
                 {
-                    offsetUs = ffmpeg.av_rescale_q(pkt->dts, _vtb, us);
+                    if (!hasOffset)
+                    {
+                        offsetUs = ffmpeg.av_rescale_q(pkt->dts, _vtb, us);
+                        hasOffset = true;
+                    }
                     waitKey = false;
                 }
                 else { FreePacket(p, false); continue; }
@@ -259,7 +286,7 @@ public sealed unsafe class StreamOutput : IDisposable
         }
 
         Close(true);
-        while (_queue.TryTake(out var rest)) FreePacket(rest, false);
+        while (TryTakePacket(out var rest)) FreePacket(rest, false);
         if (!Failed) Status = "Stopped";
         Log.Info($"Output '{_name}' closed. Sent {BytesWritten / 1024 / 1024} MB, dropped {DroppedPackets} packets.");
     }
