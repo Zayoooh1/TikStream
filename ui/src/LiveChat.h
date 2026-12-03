@@ -55,7 +55,8 @@ signals:
     void statsChanged();
     void giftReceived(const QString &user, const QString &giftName, int count, int diamonds, const QString &detail);
     void followReceived(const QString &user);
-    void chatMessageReceived(const QString &platform, const QString &user, const QString &text);
+    void chatMessageReceived(const QString &platform, const QString &user, const QString &text,
+                             bool isFollower = false, bool isSuperFan = false, bool isModerator = false);
     void ttsSkipRequested();
     void ttsMuteToggled(bool muted);
     void addTtsFilterWordRequested(const QString &suggestedText);

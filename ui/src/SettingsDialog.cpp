@@ -1146,9 +1146,90 @@ QWidget *SettingsDialog::pageTts()
     m_ttsOnChat->setChecked(m_s["ttsOnChat"].toBool(false));
     f2->addRow("", m_ttsOnChat);
 
+    m_ttsChatAlwaysActive = track(new QCheckBox("Zawsze aktywny TTS (czytaj bez prefiksu)"));
+    m_ttsChatAlwaysActive->setChecked(m_s.value("ttsChatAlwaysActive").toBool(false));
+    m_ttsChatAlwaysActive->setToolTip("Gdy zaznaczone, TTS automatycznie czyta każdą wiadomość z czatu od uprawnionych osób — bez konieczności wpisywania prefiksu (np. kropki lub !tts).");
+    f2->addRow("", m_ttsChatAlwaysActive);
+
     m_ttsChatPrefix = track(new QLineEdit(m_s["ttsChatPrefix"].toString("!tts")));
-    m_ttsChatPrefix->setPlaceholderText("np. !tts (puste = czytaj wszystko)");
+    m_ttsChatPrefix->setPlaceholderText("np. !tts lub . (puste = czytaj wszystko)");
     f2->addRow("Prefix czatu", m_ttsChatPrefix);
+
+    auto syncChatPrefixState = [this] {
+        const bool alwaysOn = m_ttsChatAlwaysActive->isChecked();
+        const bool chatOn = m_ttsOnChat->isChecked();
+        m_ttsChatPrefix->setEnabled(chatOn && !alwaysOn);
+        m_ttsChatPrefix->setToolTip(alwaysOn
+            ? QStringLiteral("Prefix jest ignorowany, ponieważ włączono 'Zawsze aktywny TTS'.")
+            : QStringLiteral("Wiadomości zaczynające się od tego prefiksu będą czytane przez TTS (puste = czytaj wszystko)."));
+    };
+    connect(m_ttsChatAlwaysActive, &QCheckBox::toggled, this, [this, syncChatPrefixState](bool on) {
+        if (on && !m_ttsOnChat->isChecked()) {
+            const QSignalBlocker b(m_ttsOnChat);
+            m_ttsOnChat->setChecked(true);
+        }
+        syncChatPrefixState();
+    });
+    connect(m_ttsOnChat, &QCheckBox::toggled, this, [this, syncChatPrefixState](bool on) {
+        if (!on && m_ttsChatAlwaysActive->isChecked()) {
+            const QSignalBlocker b(m_ttsChatAlwaysActive);
+            m_ttsChatAlwaysActive->setChecked(false);
+        }
+        syncChatPrefixState();
+    });
+    syncChatPrefixState();
+
+    auto *permWrap = new QWidget;
+    auto *permLayout = new QVBoxLayout(permWrap);
+    permLayout->setContentsMargins(0, 2, 0, 2);
+    permLayout->setSpacing(4);
+    auto *permRow1 = new QHBoxLayout;
+    permRow1->setContentsMargins(0, 0, 0, 0);
+    permRow1->setSpacing(14);
+    auto *permRow2 = new QHBoxLayout;
+    permRow2->setContentsMargins(0, 0, 0, 0);
+    permRow2->setSpacing(14);
+
+    const bool initFlw = m_s.value("ttsAllowFollowers").toBool(false);
+    const bool initSf = m_s.value("ttsAllowSuperFans").toBool(false);
+    const bool initMod = m_s.value("ttsAllowModerators").toBool(false);
+    const bool initAll = m_s.contains("ttsAllowEveryone") ? m_s.value("ttsAllowEveryone").toBool(true) : (!initFlw && !initSf && !initMod);
+
+    m_ttsAllowEveryone = track(new QCheckBox("Wszyscy"));
+    m_ttsAllowEveryone->setChecked(initAll);
+    m_ttsAllowFollowers = track(new QCheckBox("Obserwujący (Follow)"));
+    m_ttsAllowFollowers->setChecked(initAll ? false : initFlw);
+    m_ttsAllowSuperFans = track(new QCheckBox("Superfani (Sub / SuperFan)"));
+    m_ttsAllowSuperFans->setChecked(initAll ? false : initSf);
+    m_ttsAllowModerators = track(new QCheckBox("Moderatorzy"));
+    m_ttsAllowModerators->setChecked(initAll ? false : initMod);
+
+    connect(m_ttsAllowEveryone, &QCheckBox::toggled, this, [this](bool on) {
+        if (!on) return;
+        const QSignalBlocker b1(m_ttsAllowFollowers), b2(m_ttsAllowSuperFans), b3(m_ttsAllowModerators);
+        m_ttsAllowFollowers->setChecked(false);
+        m_ttsAllowSuperFans->setChecked(false);
+        m_ttsAllowModerators->setChecked(false);
+    });
+    auto uncheckEveryoneOnSpecific = [this](bool on) {
+        if (!on || !m_ttsAllowEveryone->isChecked()) return;
+        const QSignalBlocker b(m_ttsAllowEveryone);
+        m_ttsAllowEveryone->setChecked(false);
+    };
+    connect(m_ttsAllowFollowers, &QCheckBox::toggled, this, uncheckEveryoneOnSpecific);
+    connect(m_ttsAllowSuperFans, &QCheckBox::toggled, this, uncheckEveryoneOnSpecific);
+    connect(m_ttsAllowModerators, &QCheckBox::toggled, this, uncheckEveryoneOnSpecific);
+
+    permRow1->addWidget(m_ttsAllowEveryone);
+    permRow1->addWidget(m_ttsAllowFollowers);
+    permRow1->addStretch(1);
+    permRow2->addWidget(m_ttsAllowSuperFans);
+    permRow2->addWidget(m_ttsAllowModerators);
+    permRow2->addStretch(1);
+    permLayout->addLayout(permRow1);
+    permLayout->addLayout(permRow2);
+    permLayout->addWidget(hint("Zaznacz „Wszyscy” albo wybierz jedną lub więcej grup (np. Superfani + Moderatorzy)."));
+    f2->addRow("Kto może korzystać z TTS", permWrap);
 
     m_ttsCooldown = track(new PaddedSpinBox);
     m_ttsCooldown->setRange(0, 120);
@@ -1386,7 +1467,12 @@ QJsonObject SettingsDialog::result() const
     s["ttsGiftMinDiamonds"] = m_ttsGiftMinDiamonds->value();
     s["ttsOnFollow"] = m_ttsOnFollow->isChecked();
     s["ttsOnChat"] = m_ttsOnChat->isChecked();
+    s["ttsChatAlwaysActive"] = m_ttsChatAlwaysActive->isChecked();
     s["ttsChatPrefix"] = m_ttsChatPrefix->text().trimmed();
+    s["ttsAllowEveryone"] = m_ttsAllowEveryone->isChecked();
+    s["ttsAllowFollowers"] = m_ttsAllowFollowers->isChecked();
+    s["ttsAllowSuperFans"] = m_ttsAllowSuperFans->isChecked();
+    s["ttsAllowModerators"] = m_ttsAllowModerators->isChecked();
     s["ttsCooldownSec"] = m_ttsCooldown->value();
     s["ttsMaxChars"] = m_ttsMaxChars->value();
     s["ttsFilterEnabled"] = m_ttsFilterEnabled->isChecked();

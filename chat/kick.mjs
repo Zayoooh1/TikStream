@@ -240,8 +240,17 @@ for (;;) {
                     const nick = String(m?.sender?.username ?? '').trim().slice(0, 100);
                     const parsed = parseKickMessage(m?.content, emoteMap);
                     const color = String(m?.sender?.identity?.color ?? '').trim().slice(0, 16);
+                    const badges = Array.isArray(m?.sender?.identity?.badges) ? m.sender.identity.badges : [];
+                    let isModerator = false;
+                    let isSuperFan = false;
+                    for (const b of badges) {
+                        const bt = String(b?.type ?? '').toLowerCase();
+                        if (bt === 'moderator' || bt === 'broadcaster' || bt === 'staff' || bt.includes('mod')) isModerator = true;
+                        if (bt === 'subscriber' || bt === 'sub_gifter' || bt === 'founder' || bt === 'vip' || bt.includes('sub')) isSuperFan = true;
+                    }
+                    const isFollower = isModerator || isSuperFan;
                     if (nick && parsed.text) {
-                        const msg = { platform: 'kick', nick, text: parsed.text, color };
+                        const msg = { platform: 'kick', nick, text: parsed.text, color, isFollower, isSuperFan, isModerator };
                         if (parsed.parts) msg.parts = parsed.parts;
                         fresh.push(msg);
                     }

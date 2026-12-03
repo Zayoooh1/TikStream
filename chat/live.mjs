@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { TikTokLiveConnection, WebcastEvent, ControlEvent } from 'tiktok-live-connector';
-import { author, classifyError, extractChatText, extractInitialViewerCount, extractViewerCount, liveEvents } from './events.mjs';
+import { author, classifyError, extractChatText, extractInitialViewerCount, extractUserRoles, extractViewerCount, liveEvents, userKey } from './events.mjs';
 
 const account = process.argv[2];
 if (!/^[a-z\d_.]{1,24}$/i.test(account ?? '')) process.exit(2);
@@ -56,6 +56,14 @@ for (;;) {
         if (msg) process.stderr.write(`[tiktok-chat] ${msg.slice(0, 240)}\n`);
     });
     let lastViewers = null;
+    const sessionFollowers = new Set();
+    const sessionSuperFans = new Set();
+    const rememberUser = (set, user) => {
+        const key = userKey(user);
+        if (!key) return;
+        set.add(key);
+        if (set.size > 2048) set.delete(set.values().next().value);
+    };
     const emitViewers = rawCount => {
         if (rawCount === null || rawCount === undefined) return;
         if (rawCount === lastViewers) return;
@@ -64,6 +72,8 @@ for (;;) {
     };
     const updateRoom = id => {
         if (!events.enterRoom(id)) return;
+        sessionFollowers.clear();
+        sessionSuperFans.clear();
         pending = pending.filter(message => message.kind !== 'gift');
         emit({ type: 'clearGifts' });
         emit({ type: 'giftStats', count: 0, diamonds: 0 });
@@ -75,13 +85,19 @@ for (;;) {
     client.on(WebcastEvent.CHAT, event => {
         const sender = author(event.user);
         const text = extractChatText(event);
-        if (sender && text) enqueue({ platform: 'tiktok', ...sender, text });
+        if (sender && text) {
+            const roles = extractUserRoles(event, { sessionFollowers, sessionSuperFans });
+            enqueue({ platform: 'tiktok', ...sender, ...roles, text });
+        }
     });
     if (WebcastEvent.EMOTE) {
         client.on(WebcastEvent.EMOTE, event => {
             const sender = author(event.user);
             const text = extractChatText(event);
-            if (sender && text) enqueue({ platform: 'tiktok', ...sender, text });
+            if (sender && text) {
+                const roles = extractUserRoles(event, { sessionFollowers, sessionSuperFans });
+                enqueue({ platform: 'tiktok', ...sender, ...roles, text });
+            }
         });
     }
     client.on(WebcastEvent.GIFT, event => {
@@ -95,6 +111,7 @@ for (;;) {
     if (WebcastEvent.FOLLOW) {
         client.on(WebcastEvent.FOLLOW, event => {
             updateRoom(client.roomId || event.common?.roomId);
+            rememberUser(sessionFollowers, event.user);
             const flw = events.follow(event);
             if (flw) enqueue(flw);
         });
@@ -104,9 +121,17 @@ for (;;) {
             const dt = String(event.displayType || event.common?.displayText?.key || '').toLowerCase();
             if (!dt.includes('follow')) return;
             updateRoom(client.roomId || event.common?.roomId);
+            rememberUser(sessionFollowers, event.user);
             const flw = events.follow(event);
             if (flw) enqueue(flw);
         });
+    }
+    for (const sfEvent of [WebcastEvent.SUPER_FAN, WebcastEvent.SUPER_FAN_JOIN, WebcastEvent.SUB_NOTIFY]) {
+        if (sfEvent) {
+            client.on(sfEvent, event => {
+                rememberUser(sessionSuperFans, event?.user);
+            });
+        }
     }
     client.on(WebcastEvent.LIKE, event => {
         updateRoom(client.roomId || event.common?.roomId);

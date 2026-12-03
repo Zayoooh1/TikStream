@@ -129,7 +129,8 @@ private:
     void pollNowPlaying();
     void handleGiftTtsAndSoundboard(const QString &user, const QString &giftName, int count, int diamonds, const QString &detail);
     void handleFollowTts(const QString &user);
-    void handleChatTts(const QString &platform, const QString &user, const QString &text);
+    void handleChatTts(const QString &platform, const QString &user, const QString &text,
+                       bool isFollower = false, bool isSuperFan = false, bool isModerator = false);
     int addTtsFilterWords(const QString &rawWords);
     void startStreamTelemetry();
     void finalizeStreamTelemetry();

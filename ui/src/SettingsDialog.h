@@ -75,7 +75,8 @@ private:
     // audio
     QComboBox *m_desktopDev = nullptr, *m_micDev = nullptr;
     // tts
-    QCheckBox *m_ttsEnabled = nullptr, *m_ttsOnGift = nullptr, *m_ttsOnFollow = nullptr, *m_ttsOnChat = nullptr;
+    QCheckBox *m_ttsEnabled = nullptr, *m_ttsOnGift = nullptr, *m_ttsOnFollow = nullptr, *m_ttsOnChat = nullptr, *m_ttsChatAlwaysActive = nullptr;
+    QCheckBox *m_ttsAllowEveryone = nullptr, *m_ttsAllowFollowers = nullptr, *m_ttsAllowSuperFans = nullptr, *m_ttsAllowModerators = nullptr;
     QCheckBox *m_ttsFilterEnabled = nullptr, *m_ttsFilterSmartMatch = nullptr;
     QComboBox *m_ttsProvider = nullptr, *m_ttsVoice = nullptr, *m_ttsMonitor = nullptr;
     QSpinBox *m_ttsRate = nullptr, *m_ttsVolume = nullptr, *m_ttsMonitorVolume = nullptr, *m_ttsGiftMinDiamonds = nullptr, *m_ttsCooldown = nullptr, *m_ttsMaxChars = nullptr;

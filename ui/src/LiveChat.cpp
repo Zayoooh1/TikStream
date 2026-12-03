@@ -1401,7 +1401,10 @@ void LiveChat::appendMessages(const QJsonArray &messages)
             continue;
         }
         ++m_totalChatMessages;
-        emit chatMessageReceived(platform, nick, text);
+        const bool isFollower = message["isFollower"].toBool(false);
+        const bool isSuperFan = message["isSuperFan"].toBool(false);
+        const bool isModerator = message["isModerator"].toBool(false);
+        emit chatMessageReceived(platform, nick, text, isFollower, isSuperFan, isModerator);
         if (!chatChanged) {
             m_messages->setUpdatesEnabled(false);
             chatChanged = true;

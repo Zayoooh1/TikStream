@@ -295,7 +295,12 @@ public sealed class AppSettings
     public int TtsGiftMinDiamonds { get; set; } = 10;
     public bool TtsOnFollow { get; set; }
     public bool TtsOnChat { get; set; }
+    public bool TtsChatAlwaysActive { get; set; }
     public string TtsChatPrefix { get; set; } = "!tts";
+    public bool TtsAllowEveryone { get; set; } = true;
+    public bool TtsAllowFollowers { get; set; }
+    public bool TtsAllowSuperFans { get; set; }
+    public bool TtsAllowModerators { get; set; }
     public int TtsCooldownSec { get; set; } = 5;
     public int TtsMaxChars { get; set; } = 140;
     public bool TtsFilterEnabled { get; set; } = true;

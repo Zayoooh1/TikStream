@@ -51,6 +51,87 @@ export function author(user) {
     return { nick: String(nick).slice(0, 100), avatar: String(avatar).slice(0, 1500) };
 }
 
+export function userKey(user) {
+    const id = user?.idStr || user?.id;
+    if (id && String(id) !== '0') return `id:${String(id)}`;
+    const nick = user?.displayId || user?.uniqueId || user?.nickname;
+    return nick ? `nick:${String(nick).toLowerCase()}` : '';
+}
+
+function badgeStrings(badge) {
+    const out = [];
+    const push = v => { if (typeof v === 'string' && v) out.push(v.toLowerCase()); };
+    push(badge?.type);
+    push(badge?.name);
+    push(badge?.openweburl);
+    push(badge?.text?.key);
+    push(badge?.text?.defaultPattern);
+    push(badge?.str?.str);
+    push(badge?.combine?.str);
+    push(badge?.combine?.text?.key);
+    push(badge?.combine?.text?.defaultPattern);
+    push(badge?.privilegeLogExtra?.privilegeId);
+    for (const u of badge?.image?.image?.urlList ?? []) push(u);
+    for (const u of badge?.combine?.icon?.urlList ?? []) push(u);
+    push(badge?.image?.url);
+    push(badge?.url);
+    return out;
+}
+
+export function extractUserRoles(event, { sessionFollowers = null, sessionSuperFans = null } = {}) {
+    const user = event?.user ?? {};
+    const identity = event?.userIdentity ?? {};
+    const attr = user?.userAttr ?? {};
+    const badges = Array.isArray(user?.badgeList) ? user.badgeList : [];
+    const key = userKey(user);
+
+    let isModerator = Boolean(
+        identity.isModeratorOfAnchor
+        || identity.isAnchor
+        || attr.isAdmin
+        || attr.isSuperAdmin
+        || attr.isChannelAdmin
+        || event?.isModerator
+    );
+
+    const followStatus = Number(user?.followInfo?.followStatus ?? user?.followStatus ?? event?.followRole ?? 0);
+    let isFollower = Boolean(
+        identity.isFollowerOfAnchor
+        || identity.isMutualFollowingWithAnchor
+        || identity.isAnchor
+        || user?.isFollower
+        || (Number.isFinite(followStatus) && followStatus >= 1)
+        || (key && sessionFollowers?.has(key))
+    );
+
+    const subStatus = Number(user?.subscribeInfo?.status ?? 0);
+    let isSuperFan = Boolean(
+        identity.isSubscriberOfAnchor
+        || user?.isSubscribe
+        || user?.subscribeInfo?.isSubscribe
+        || user?.subscribeInfo?.isSubscribedToAnchor
+        || subStatus === 1
+        || subStatus === 2
+        || event?.isSubscriber
+        || (key && sessionSuperFans?.has(key))
+    );
+
+    for (const b of badges) {
+        const scene = Number(b?.sceneType ?? b?.badgeSceneType ?? 0);
+        if (scene === 1 || scene === 12) isModerator = true;
+        if (scene === 4 || scene === 7) isSuperFan = true;
+        const strs = badgeStrings(b);
+        for (const s of strs) {
+            if (s.includes('moderator') || s.includes('pm_mt_moderator') || s.includes('room_admin'))
+                isModerator = true;
+            if (s.includes('superfan') || s.includes('super_fan') || s.includes('/sub_') || s.includes('subscriber'))
+                isSuperFan = true;
+        }
+    }
+
+    return { isFollower, isSuperFan, isModerator };
+}
+
 const TIKTOK_EMOJIS = {
     smile: '😊',
     happy: '😄',

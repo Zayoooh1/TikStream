@@ -866,8 +866,9 @@ void MainWindow::buildDocks()
     });
     connect(m_liveChat, &LiveChat::addTtsFilterWordRequested, this, [this](const QString &suggested) {
         QString initial = suggested.trimmed();
+        const bool alwaysActive = m_s.value("ttsChatAlwaysActive").toBool(false);
         const QString prefix = m_s["ttsChatPrefix"].toString("!tts").trimmed();
-        if (!prefix.isEmpty() && initial.startsWith(prefix, Qt::CaseInsensitive))
+        if (!alwaysActive && !prefix.isEmpty() && initial.startsWith(prefix, Qt::CaseInsensitive))
             initial = initial.mid(prefix.size()).trimmed();
         bool ok = false;
         const QString input = QInputDialog::getText(
@@ -4185,14 +4186,30 @@ void MainWindow::handleFollowTts(const QString &user)
     });
 }
 
-void MainWindow::handleChatTts(const QString &, const QString &user, const QString &text)
+void MainWindow::handleChatTts(const QString &, const QString &user, const QString &text,
+                               bool isFollower, bool isSuperFan, bool isModerator)
 {
-    if (!m_s["ttsEnabled"].toBool(false) || m_s["ttsMuted"].toBool(false) || !m_s["ttsOnChat"].toBool(false)) return;
+    if (!m_s["ttsEnabled"].toBool(false) || m_s["ttsMuted"].toBool(false)) return;
+    const bool alwaysActive = m_s.value("ttsChatAlwaysActive").toBool(false);
+    if (!m_s["ttsOnChat"].toBool(false) && !alwaysActive) return;
+
+    const bool allowAll = m_s.value("ttsAllowEveryone").toBool(true);
+    const bool allowFollowers = m_s.value("ttsAllowFollowers").toBool(false);
+    const bool allowSuperFans = m_s.value("ttsAllowSuperFans").toBool(false);
+    const bool allowModerators = m_s.value("ttsAllowModerators").toBool(false);
+    const bool allowed = allowAll
+        || (allowFollowers && isFollower)
+        || (allowSuperFans && isSuperFan)
+        || (allowModerators && isModerator);
+    if (!allowed) return;
+
     QString body = text.trimmed();
-    const QString prefix = m_s["ttsChatPrefix"].toString("!tts").trimmed();
-    if (!prefix.isEmpty()) {
-        if (!body.startsWith(prefix, Qt::CaseInsensitive)) return;
-        body = body.mid(prefix.size()).trimmed();
+    if (!alwaysActive) {
+        const QString prefix = m_s["ttsChatPrefix"].toString("!tts").trimmed();
+        if (!prefix.isEmpty()) {
+            if (!body.startsWith(prefix, Qt::CaseInsensitive)) return;
+            body = body.mid(prefix.size()).trimmed();
+        }
     }
     if (body.isEmpty()) return;
     // Basic URL & duplicate spam filter
