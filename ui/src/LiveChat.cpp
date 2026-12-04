@@ -6,6 +6,7 @@
 #include <QDesktopServices>
 #include <QEvent>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QImageReader>
@@ -27,6 +28,7 @@
 #include <QStandardPaths>
 #include <QStyle>
 #include <QStyledItemDelegate>
+#include <QTime>
 #include <QVBoxLayout>
 #include <QVariantAnimation>
 #include <QWheelEvent>
@@ -422,6 +424,14 @@ public:
     struct Row { QString sender, nick, text; };
     const QList<Row> &rows() const { return m_rows; }
 
+    void setScale(qreal scale)
+    {
+        const qreal clamped = std::clamp(scale, 0.85, 1.80);
+        if (std::abs(m_scale - clamped) < 0.01) return;
+        m_scale = clamped;
+        changed();
+    }
+
     void clear()
     {
         m_turn.stop();
@@ -492,14 +502,19 @@ protected:
     }
 
 private:
-    static constexpr int barHeight = 48;
     QList<Row> m_rows;
     QQueue<Row> m_waiting;
     QVariantAnimation m_turn;
+    qreal m_scale = 1.0;
+
+    int barHeight() const
+    {
+        return std::clamp(int(std::lround(58.0 * m_scale)), 52, 92);
+    }
 
     void changed()
     {
-        const int h = m_rows.isEmpty() ? 0 : barHeight;
+        const int h = m_rows.isEmpty() ? 0 : barHeight();
         if (minimumHeight() != h || maximumHeight() != h) {
             setFixedHeight(h);
             setVisible(h > 0);
@@ -512,27 +527,33 @@ private:
 
     void paintCard(QPainter &painter, const Row &row, qreal left, qreal cardW) const
     {
-        const QRectF card(left, 4.0, std::max(24.0, cardW), barHeight - 8.0);
+        const int bh = barHeight();
+        const QRectF card(left, 4.0, std::max(24.0, cardW), bh - 8.0);
         painter.setPen(QPen(QColor(255, 196, 61, 95), 1.0));
         painter.setBrush(QColor(28, 25, 38, 235));
         painter.drawRoundedRect(card, 5, 5);
-        const qreal x = card.left() + 7.0;
-        const int available = std::max(0, int(card.width()) - 14);
+        const qreal x = card.left() + 8.0;
+        const int available = std::max(0, int(card.width()) - 16);
+        const int nickPx = std::clamp(int(std::lround(16.0 * m_scale)), 14, 26);
+        const int giftPx = std::clamp(int(std::lround(13.0 * m_scale)), 11, 20);
+        const qreal nickH = std::max<qreal>(22.0, nickPx + 6.0);
+        const qreal giftH = std::max<qreal>(18.0, card.height() - nickH - 5.0);
+
         QFont nickF = painter.font();
-        nickF.setPixelSize(11);
+        nickF.setPixelSize(nickPx);
         nickF.setBold(true);
         painter.setFont(nickF);
         const QFontMetrics nfm(nickF);
         painter.setPen(QColor(255, 214, 102));
-        painter.drawText(QRectF(x, card.top() + 3.0, available, 16.0), Qt::AlignVCenter | Qt::AlignLeft,
+        painter.drawText(QRectF(x, card.top() + 3.0, available, nickH), Qt::AlignVCenter | Qt::AlignLeft,
                          nfm.elidedText(row.nick, Qt::ElideRight, available));
         QFont giftF = painter.font();
-        giftF.setPixelSize(12);
+        giftF.setPixelSize(giftPx);
         giftF.setBold(false);
         painter.setFont(giftF);
         const QFontMetrics gfm(giftF);
         painter.setPen(QColor(242, 244, 250));
-        painter.drawText(QRectF(x, card.top() + 19.0, available, 18.0), Qt::AlignVCenter | Qt::AlignLeft,
+        painter.drawText(QRectF(x, card.top() + 3.0 + nickH, available, giftH), Qt::AlignVCenter | Qt::AlignLeft,
                          gfm.elidedText(row.text, Qt::ElideRight, available));
     }
 };
@@ -675,6 +696,57 @@ LiveChat::LiveChat(QWidget *parent) : QWidget(parent)
     giftStatsBar->addStretch(1);
     giftStatsBar->addWidget(m_giftEarned);
 
+    // Recent Followers panel (last 10 new followers, newest first)
+    auto *flwFrame = new QFrame(this);
+    flwFrame->setObjectName("liveChatFollowers");
+    flwFrame->setStyleSheet(
+        "#liveChatFollowers { background: rgba(24, 26, 36, 220); border: 1px solid rgba(254, 44, 85, 75); border-radius: 6px; }"
+    );
+    auto *flwLay = new QVBoxLayout(flwFrame);
+    flwLay->setContentsMargins(6, 4, 6, 4);
+    flwLay->setSpacing(3);
+    auto *flwHead = new QHBoxLayout;
+    flwHead->setContentsMargins(0, 0, 0, 0);
+    flwHead->setSpacing(4);
+    m_followersToggle = new QPushButton(QStringLiteral("▾"), flwFrame);
+    m_followersToggle->setFixedSize(20, 20);
+    m_followersToggle->setCursor(Qt::PointingHandCursor);
+    m_followersToggle->setStyleSheet("padding: 0px; border: none; background: transparent; color: #ff6b93; font-weight: bold;");
+    m_followersToggle->setToolTip("Zwiń / rozwiń listę ostatnich obserwujących");
+    m_followersHeader = new QLabel(QStringLiteral("❤ Nowi obserwujący (0/10)"), flwFrame);
+    m_followersHeader->setStyleSheet("color: #ff6b93; font-weight: 700; font-size: 12px;");
+    m_followersClear = new QPushButton(QStringLiteral("Wyczyść"), flwFrame);
+    m_followersClear->setFixedHeight(20);
+    m_followersClear->setCursor(Qt::PointingHandCursor);
+    m_followersClear->setStyleSheet("padding: 0px 6px; font-size: 11px; min-height: 0px;");
+    flwHead->addWidget(m_followersToggle);
+    flwHead->addWidget(m_followersHeader, 1);
+    flwHead->addWidget(m_followersClear);
+    flwLay->addLayout(flwHead);
+
+    m_followersList = new QListWidget(flwFrame);
+    m_followersList->setObjectName("liveChatFollowersList");
+    m_followersList->setSelectionMode(QAbstractItemView::NoSelection);
+    m_followersList->setFocusPolicy(Qt::NoFocus);
+    m_followersList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_followersList->setStyleSheet(
+        "#liveChatFollowersList { background: transparent; border: none; outline: none; font-size: 13px; color: #f2f4fa; }"
+        "#liveChatFollowersList::item { padding: 1px 4px; }"
+    );
+    flwLay->addWidget(m_followersList);
+    m_followersPanel = flwFrame;
+
+    connect(m_followersToggle, &QPushButton::clicked, this, [this] {
+        m_followersExpanded = !m_followersExpanded;
+        m_followersToggle->setText(m_followersExpanded ? QStringLiteral("▾") : QStringLiteral("▸"));
+        refreshRecentFollowersUi();
+    });
+    connect(m_followersClear, &QPushButton::clicked, this, [this] {
+        m_recentFollowers.clear();
+        refreshRecentFollowersUi();
+    });
+    refreshRecentFollowersUi();
+
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(5);
@@ -683,6 +755,7 @@ LiveChat::LiveChat(QWidget *parent) : QWidget(parent)
     layout->addLayout(statusRow);
     layout->addWidget(m_gifts);
     layout->addWidget(m_messages, 1);
+    layout->addWidget(m_followersPanel);
     layout->addLayout(actions);
     layout->addLayout(giftStatsBar);
     layout->addLayout(bottomBar);
@@ -833,6 +906,7 @@ void LiveChat::setChatScale(qreal scale)
     const qreal clamped = std::round(std::clamp(scale, 0.75, 2.20) * 20.0) / 20.0;
     m_chatScale = clamped;
     if (m_delegate) m_delegate->setScale(m_chatScale);
+    if (m_gifts) m_gifts->setScale(m_chatScale);
     if (m_zoomReset) m_zoomReset->setText(QStringLiteral("%1%").arg(int(std::lround(m_chatScale * 100.0))));
     if (m_messages) {
         m_messages->doItemsLayout();
@@ -897,8 +971,61 @@ void LiveChat::resetSessionStats()
     m_totalFollows = 0;
     m_totalChatMessages = 0;
     m_gifterDiamonds.clear();
+    m_recentFollowers.clear();
+    refreshRecentFollowersUi();
     updateGiftStats();
     emit statsChanged();
+}
+
+void LiveChat::addRecentFollower(const QString &nick)
+{
+    const QString clean = nick.trimmed().left(80);
+    if (clean.isEmpty()) return;
+    for (int i = 0; i < m_recentFollowers.size(); ++i) {
+        if (m_recentFollowers[i].second.compare(clean, Qt::CaseInsensitive) == 0) {
+            m_recentFollowers.removeAt(i);
+            break;
+        }
+    }
+    m_recentFollowers.prepend({QTime::currentTime().toString(QStringLiteral("HH:mm")), clean});
+    while (m_recentFollowers.size() > 10)
+        m_recentFollowers.removeLast();
+    refreshRecentFollowersUi();
+}
+
+void LiveChat::refreshRecentFollowersUi()
+{
+    if (!m_followersHeader || !m_followersList) return;
+    const int shown = m_recentFollowers.size();
+    m_followersHeader->setText(m_totalFollows > shown
+        ? QStringLiteral("❤ Nowi obserwujący (%1/10 · łącznie %2)").arg(shown).arg(m_totalFollows)
+        : QStringLiteral("❤ Nowi obserwujący (%1/10)").arg(shown));
+    if (m_followersClear) m_followersClear->setVisible(shown > 0);
+    m_followersList->setVisible(m_followersExpanded);
+    if (!m_followersExpanded) return;
+
+    m_followersList->clear();
+    if (m_recentFollowers.isEmpty()) {
+        auto *empty = new QListWidgetItem(QStringLiteral("Brak nowych obserwujących w tej sesji"), m_followersList);
+        empty->setForeground(QColor(139, 143, 163));
+        QFont f = empty->font();
+        f.setPixelSize(12);
+        empty->setFont(f);
+        m_followersList->setFixedHeight(24);
+        return;
+    }
+
+    for (const auto &[ts, name] : m_recentFollowers) {
+        auto *it = new QListWidgetItem(QStringLiteral("❤  %1   %2").arg(ts, name), m_followersList);
+        QFont f = it->font();
+        f.setPixelSize(13);
+        f.setBold(true);
+        it->setFont(f);
+        it->setForeground(QColor(248, 250, 252));
+    }
+    const int rowH = 22;
+    const int desiredH = std::clamp(shown * rowH + 6, 26, 118);
+    m_followersList->setFixedHeight(desiredH);
 }
 
 int LiveChat::viewerCount() const
@@ -1395,6 +1522,7 @@ void LiveChat::appendMessages(const QJsonArray &messages)
         }
         if (message["kind"] == "follow") {
             ++m_totalFollows;
+            addRecentFollower(nick);
             emit alertTriggered("follow", nick, "followed the channel!");
             emit followReceived(nick);
             emit statsChanged();

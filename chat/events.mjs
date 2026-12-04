@@ -41,14 +41,16 @@ export function extractInitialViewerCount(roomInfo) {
 }
 
 export function author(user) {
-    const nick = user?.displayId || user?.uniqueId || user?.nickname;
+    const display = String(user?.nickname ?? '').trim();
+    const handle = String(user?.displayId ?? user?.uniqueId ?? '').trim();
+    const nick = display || handle;
     if (!nick) return null;
     const avatar = user.avatarThumb?.urlList?.[0]
         || user.avatarMedium?.urlList?.[0]
         || user.avatarLarge?.urlList?.[0]
         || user.avatarThumb?.url
         || '';
-    return { nick: String(nick).slice(0, 100), avatar: String(avatar).slice(0, 1500) };
+    return { nick: nick.slice(0, 100), avatar: String(avatar).slice(0, 1500) };
 }
 
 export function userKey(user) {

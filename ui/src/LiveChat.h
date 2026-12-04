@@ -86,6 +86,8 @@ private:
     void readEvents();
     void readKickEvents();
     void appendMessages(const QJsonArray &messages);
+    void addRecentFollower(const QString &nick);
+    void refreshRecentFollowersUi();
     void requestAvatar(const QString &url);
     void startAvatar(const QString &url);
     void requestEmote(const QString &url);
@@ -111,6 +113,13 @@ private:
     QPushButton *m_ttsMuteBtn = nullptr;
     QListWidget *m_messages;
     ChatMessageDelegate *m_delegate = nullptr;
+    QWidget *m_followersPanel = nullptr;
+    QLabel *m_followersHeader = nullptr;
+    QPushButton *m_followersToggle = nullptr;
+    QPushButton *m_followersClear = nullptr;
+    QListWidget *m_followersList = nullptr;
+    QList<QPair<QString, QString>> m_recentFollowers; // (HH:mm, displayName), newest first, max 10
+    bool m_followersExpanded = true;
     QPushButton *m_zoomReset = nullptr;
     QPushButton *m_autoScrollBtn = nullptr;
     qreal m_chatScale = 1.0;
