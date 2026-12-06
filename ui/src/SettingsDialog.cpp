@@ -2,6 +2,7 @@
 
 #include "EngineHost.h"
 #include "Hotkeys.h"
+#include "SourceTypes.h"
 #include "Widgets.h"
 
 #include <QCheckBox>
@@ -21,8 +22,10 @@
 #include <QPixmap>
 #include <QPointer>
 #include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QScrollArea>
 #include <QSlider>
@@ -35,6 +38,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <numeric>
 #include <memory>
 
@@ -999,6 +1003,256 @@ QWidget *SettingsDialog::pageAudio()
     m_micDev = new QComboBox;
     fill(m_micDev, m_devices["inputs"].toArray(), firstSourceOfType(sources, "AudioInput"));
     f->addRow("Microphone", m_micDev);
+
+    // ---------- Centralized Smooth Auto-Ducking ----------
+    QFormLayout *fd;
+    v->addWidget(card(w, &fd, "Auto-Ducking (Płynne ściszanie pod głos)",
+        "Automatycznie, łagodnie i naturalnie ścisza wybrane źródła dźwięku (np. Spotify, grę, dźwięk pulpitu), gdy mówisz przez wybrane urządzenie wejściowe."));
+
+    m_duckEnabled = track(new QCheckBox("Włącz Auto-Ducking"));
+    m_duckEnabled->setChecked(m_s.value("globalDuckingEnabled").toBool(false));
+    fd->addRow("", m_duckEnabled);
+
+    m_duckInputCombo = new QComboBox;
+    m_duckInputCombo->addItem("Auto (aktywny mikrofon)", "");
+    for (const auto &sv : sources) {
+        const auto so = sv.toObject();
+        if (so["type"].toString() == "AudioInput")
+            m_duckInputCombo->addItem(themedIcon("mic"), "Źródło: " + so["name"].toString(), "src:" + so["id"].toString());
+    }
+    for (const auto &d : m_devices["inputs"].toArray()) {
+        const auto dev = d.toObject();
+        m_duckInputCombo->addItem(themedIcon("mic"), "Urządzenie: " + dev["name"].toString(), dev["id"].toString());
+    }
+    const QString curInput = m_s["globalDuckingInputDeviceId"].toString();
+    const int inIdx = m_duckInputCombo->findData(curInput);
+    m_duckInputCombo->setCurrentIndex(inIdx >= 0 ? inIdx : 0);
+    track(m_duckInputCombo);
+    fd->addRow("Urządzenie wejściowe", m_duckInputCombo);
+
+    m_duckPresetCombo = new QComboBox;
+    m_duckPresetCombo->addItem("— Wybierz preset (opcjonalnie) —", "");
+    m_duckPresetCombo->addItem("Naturalny / Spokojny (Domyślny)", "natural");
+    m_duckPresetCombo->addItem("Delikatny (Muzyka / Spotify w tle)", "gentle");
+    m_duckPresetCombo->addItem("Podcast / Radio (wyraźne ściszenie)", "podcast");
+    m_duckPresetCombo->addItem("Szybki (Gry / dynamiczna mowa)", "fast");
+    fd->addRow("Preset charakteru", m_duckPresetCombo);
+
+    // Live Mic Level + Gain Reduction preview meters
+    auto *liveWrap = new QWidget;
+    auto *liveGrid = new QVBoxLayout(liveWrap);
+    liveGrid->setContentsMargins(0, 2, 0, 2);
+    liveGrid->setSpacing(4);
+    auto makeMeterRow = [](const QString &cap, QProgressBar *&bar, QLabel *&lbl, const QString &chunkColor) {
+        auto *row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(8);
+        auto *c = new QLabel(cap);
+        c->setFixedWidth(92);
+        c->setObjectName("hint");
+        bar = new QProgressBar;
+        bar->setTextVisible(false);
+        bar->setFixedHeight(10);
+        bar->setRange(0, 600);
+        bar->setValue(0);
+        bar->setStyleSheet(QStringLiteral(
+            "QProgressBar { background: #14151c; border: 1px solid #2b2e3c; border-radius: 5px; }"
+            "QProgressBar::chunk { background: %1; border-radius: 4px; }").arg(chunkColor));
+        lbl = new QLabel("-inf dB");
+        lbl->setFixedWidth(98);
+        lbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        lbl->setObjectName("hint");
+        row->addWidget(c);
+        row->addWidget(bar, 1);
+        row->addWidget(lbl);
+        return row;
+    };
+    liveGrid->addLayout(makeMeterRow("Głos (mikrofon)", m_duckMicBar, m_duckMicLabel, "#25f4ee"));
+    liveGrid->addLayout(makeMeterRow("Ściszenie", m_duckGrBar, m_duckGrLabel, "#fe2c55"));
+    m_duckGrBar->setRange(0, 360);
+    m_duckGrLabel->setText("0.0 dB");
+    fd->addRow("Podgląd na żywo", liveWrap);
+
+    // Checkable Audio Sources list (include/exclude which sources are ducked)
+    auto *targetsWrap = new QWidget;
+    auto *tv = new QVBoxLayout(targetsWrap);
+    tv->setContentsMargins(0, 0, 0, 0);
+    tv->setSpacing(6);
+
+    m_duckTargetsList = new QListWidget;
+    m_duckTargetsList->setMinimumHeight(125);
+    m_duckTargetsList->setMaximumHeight(200);
+    const bool targetsConfigured = m_s.value("globalDuckingTargetsConfigured").toBool(false);
+    m_duckTargetsTouched = targetsConfigured;
+    QSet<QString> savedTargets;
+    for (const auto &tvItem : m_s.value("globalDuckingTargetIds").toArray())
+        savedTargets.insert(tvItem.toString());
+
+    auto addTargetRow = [&](const QString &id, const QString &label, const QString &iconName, bool defaultOn) {
+        auto *it = new QListWidgetItem(themedIcon(iconName), label, m_duckTargetsList);
+        it->setData(Qt::UserRole, id);
+        it->setData(Qt::UserRole + 1, defaultOn);
+        it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+        const bool checked = targetsConfigured ? savedTargets.contains(id) : defaultOn;
+        it->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+        it->setSizeHint(QSize(0, 28));
+    };
+
+    for (const auto &sv : sources) {
+        const auto so = sv.toObject();
+        const QString t = so["type"].toString();
+        const QString id = so["id"].toString();
+        if (t == "AudioInput") continue;
+        if (t == "AudioApplication" || t == "AudioOutput" || t == "Media" || t == "Browser") {
+            QString label = so["name"].toString();
+            if (t == "AudioApplication") {
+                const QString app = so["deviceId"].toString();
+                if (!app.isEmpty() && !label.contains(app, Qt::CaseInsensitive))
+                    label += " (" + app + ")";
+                else
+                    label += " (Aplikacja)";
+            } else if (t == "AudioOutput") {
+                label += " (Wyjście / Pulpit)";
+            } else if (t == "Media") {
+                label += " (Media)";
+            } else if (t == "Browser") {
+                label += " (Przeglądarka)";
+            }
+            addTargetRow(id, label, sourceTypeInfo(t).icon, true);
+        } else if (t == "AlertBox") {
+            addTargetRow(id, so["name"].toString() + " (Alerty)", "broadcast", false);
+        }
+    }
+    addTargetRow("__soundboard__", "Soundboard", "speaker", false);
+    addTargetRow("__tts__", "Wbudowany TTS", "text", false);
+
+    connect(m_duckTargetsList, &QListWidget::itemChanged, this, [this] {
+        m_duckTargetsTouched = true;
+        markDirty();
+    });
+    tv->addWidget(m_duckTargetsList);
+
+    auto *tBtns = new QHBoxLayout;
+    tBtns->setContentsMargins(0, 0, 0, 0);
+    tBtns->setSpacing(6);
+    auto *btnAll = new QPushButton("Zaznacz wszystkie");
+    auto *btnMusicGames = new QPushButton("Muzyka i gry");
+    auto *btnNone = new QPushButton("Odznacz wszystkie");
+    for (auto *b : {btnAll, btnMusicGames, btnNone}) {
+        b->setCursor(Qt::PointingHandCursor);
+        tBtns->addWidget(b);
+    }
+    tBtns->addStretch(1);
+    connect(btnAll, &QPushButton::clicked, this, [this] {
+        QSignalBlocker b(m_duckTargetsList);
+        for (int i = 0; i < m_duckTargetsList->count(); ++i)
+            m_duckTargetsList->item(i)->setCheckState(Qt::Checked);
+        m_duckTargetsTouched = true;
+        markDirty();
+    });
+    connect(btnMusicGames, &QPushButton::clicked, this, [this] {
+        QSignalBlocker b(m_duckTargetsList);
+        for (int i = 0; i < m_duckTargetsList->count(); ++i) {
+            auto *it = m_duckTargetsList->item(i);
+            it->setCheckState(it->data(Qt::UserRole + 1).toBool() ? Qt::Checked : Qt::Unchecked);
+        }
+        m_duckTargetsTouched = true;
+        markDirty();
+    });
+    connect(btnNone, &QPushButton::clicked, this, [this] {
+        QSignalBlocker b(m_duckTargetsList);
+        for (int i = 0; i < m_duckTargetsList->count(); ++i)
+            m_duckTargetsList->item(i)->setCheckState(Qt::Unchecked);
+        m_duckTargetsTouched = true;
+        markDirty();
+    });
+    tv->addLayout(tBtns);
+    tv->addWidget(hint("Zaznacz źródła, które mają się ściszać podczas mówienia (np. Spotify, gra, Desktop Audio), i odznacz te, które mają pozostać bez zmian (np. Discord)."));
+    fd->addRow("Podatne źródła", targetsWrap);
+
+    auto makeSliderSpin = [&](int minV, int maxV, int step, int val, const QString &suffix, QSpinBox *&outSpin) -> QWidget * {
+        auto *wrap = new QWidget;
+        auto *row = new QHBoxLayout(wrap);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(8);
+        auto *sl = new QSlider(Qt::Horizontal);
+        sl->setRange(minV, maxV);
+        sl->setSingleStep(step);
+        sl->setValue(std::clamp(val, minV, maxV));
+        auto *sp = new PaddedSpinBox;
+        sp->setRange(minV, maxV);
+        sp->setSingleStep(step);
+        sp->setSuffix(suffix);
+        sp->setFixedWidth(96);
+        sp->setValue(sl->value());
+        row->addWidget(sl, 1);
+        row->addWidget(sp);
+        connect(sl, &QSlider::valueChanged, this, [this, sp](int x) {
+            if (sp->value() != x) { QSignalBlocker b(sp); sp->setValue(x); }
+            markDirty();
+        });
+        connect(sp, &QSpinBox::valueChanged, this, [this, sl](int x) {
+            if (sl->value() != x) { QSignalBlocker b(sl); sl->setValue(x); }
+            markDirty();
+        });
+        outSpin = sp;
+        return wrap;
+    };
+
+    fd->addRow("Poziom ściszenia", makeSliderSpin(-36, 0, 1, qRound(m_s.value("globalDuckingAmountDb").toDouble(-10.0)), " dB", m_duckAmount));
+    fd->addRow("Próg głosu", makeSliderSpin(-60, 0, 1, qRound(m_s.value("globalDuckingThresholdDb").toDouble(-34.0)), " dB", m_duckThreshold));
+    fd->addRow("Miękkie kolano (Knee)", makeSliderSpin(0, 18, 1, qRound(m_s.value("globalDuckingKneeDb").toDouble(6.0)), " dB", m_duckKnee));
+    fd->addRow("Histereza", makeSliderSpin(0, 10, 1, qRound(m_s.value("globalDuckingHysteresisDb").toDouble(3.0)), " dB", m_duckHysteresis));
+    fd->addRow("Opóźnienie startu (Delay)", makeSliderSpin(0, 300, 5, m_s.value("globalDuckingTriggerDelayMs").toInt(20), " ms", m_duckTriggerDelay));
+    fd->addRow("Atak (czas ściszania)", makeSliderSpin(10, 1000, 10, m_s.value("globalDuckingAttackMs").toInt(140), " ms", m_duckAttack));
+    fd->addRow("Podtrzymanie (Hold)", makeSliderSpin(0, 2500, 25, m_s.value("globalDuckingHoldMs").toInt(400), " ms", m_duckHold));
+    fd->addRow("Powrót (Release)", makeSliderSpin(100, 3000, 50, m_s.value("globalDuckingReleaseMs").toInt(900), " ms", m_duckRelease));
+
+    m_duckSmoothCurve = track(new QCheckBox("Płynna krzywa S-curve (naturalne, spokojne wejście i powrót głośności w skali dB)"));
+    m_duckSmoothCurve->setChecked(m_s.value("globalDuckingSmoothCurve").toBool(true));
+    fd->addRow("", m_duckSmoothCurve);
+    fd->addRow("", hint("Wskazówka: wyższy Attack (120–220 ms), Hold (350–500 ms), Release (800–1200 ms) i Soft Knee (6–8 dB) sprawiają, że Spotify i gra wyciszają się miękko, bez gwałtownego „pompowania”. Kliknij Apply, aby od razu przetestować na żywo."));
+
+    connect(m_duckPresetCombo, &QComboBox::currentIndexChanged, this, [this] {
+        const QString p = m_duckPresetCombo->currentData().toString();
+        if (p.isEmpty()) return;
+        if (p == "natural") {
+            m_duckAmount->setValue(-10); m_duckThreshold->setValue(-34); m_duckKnee->setValue(6); m_duckHysteresis->setValue(3);
+            m_duckTriggerDelay->setValue(20); m_duckAttack->setValue(140); m_duckHold->setValue(400); m_duckRelease->setValue(900);
+            m_duckSmoothCurve->setChecked(true);
+        } else if (p == "gentle") {
+            m_duckAmount->setValue(-7); m_duckThreshold->setValue(-32); m_duckKnee->setValue(8); m_duckHysteresis->setValue(3);
+            m_duckTriggerDelay->setValue(30); m_duckAttack->setValue(220); m_duckHold->setValue(500); m_duckRelease->setValue(1200);
+            m_duckSmoothCurve->setChecked(true);
+        } else if (p == "podcast") {
+            m_duckAmount->setValue(-14); m_duckThreshold->setValue(-36); m_duckKnee->setValue(5); m_duckHysteresis->setValue(3);
+            m_duckTriggerDelay->setValue(10); m_duckAttack->setValue(90); m_duckHold->setValue(350); m_duckRelease->setValue(750);
+            m_duckSmoothCurve->setChecked(true);
+        } else if (p == "fast") {
+            m_duckAmount->setValue(-12); m_duckThreshold->setValue(-30); m_duckKnee->setValue(3); m_duckHysteresis->setValue(2);
+            m_duckTriggerDelay->setValue(0); m_duckAttack->setValue(45); m_duckHold->setValue(250); m_duckRelease->setValue(500);
+            m_duckSmoothCurve->setChecked(true);
+        }
+        markDirty();
+    });
+
+    m_duckPollTimer = new QTimer(this);
+    m_duckPollTimer->setInterval(65);
+    connect(m_duckPollTimer, &QTimer::timeout, this, [this] {
+        if (!isVisible()) return;
+        const QJsonObject st = EngineHost::instance().callObj("duckingStatus");
+        const double micDb = st.value("micLevelDb").toDouble(-90.0);
+        const double redDb = st.value("reductionDb").toDouble(0.0);
+        const bool active = st.value("active").toBool(false);
+        const int micBarVal = std::clamp(qRound((micDb + 60.0) * 10.0), 0, 600);
+        const int grBarVal = std::clamp(qRound(-redDb * 10.0), 0, 360);
+        if (m_duckMicBar) m_duckMicBar->setValue(micBarVal);
+        if (m_duckMicLabel) m_duckMicLabel->setText(micDb <= -89.0 ? QStringLiteral("-inf dB") : QStringLiteral("%1 dB").arg(micDb, 0, 'f', 1));
+        if (m_duckGrBar) m_duckGrBar->setValue(grBarVal);
+        if (m_duckGrLabel) m_duckGrLabel->setText(active ? QStringLiteral("%1 dB · DUCK").arg(redDb, 0, 'f', 1) : QStringLiteral("%1 dB").arg(redDb, 0, 'f', 1));
+    });
+    m_duckPollTimer->start();
+
     return scrollPage(w, v);
 }
 
@@ -1244,7 +1498,7 @@ QWidget *SettingsDialog::pageTts()
 
     QFormLayout *f3;
     v->addWidget(card(w, &f3, "Filtr słów TTS",
-        "Wiadomości z czatu oraz nicki zawierające dodane słowa lub frazy zostaną automatycznie pominięte przez TTS. Domyślnie lista jest pusta."));
+        "Wiadomości z czatu oraz nicki zawierające słowa z czarnej listy zostaną automatycznie pominięte przez TTS. Domyślnie zawiera listę słów zakazanych na Twitchu, TikToku i Kicku."));
 
     m_ttsFilterEnabled = track(new QCheckBox("Włącz filtr słów TTS"));
     m_ttsFilterEnabled->setChecked(m_s.value("ttsFilterEnabled").toBool(true));
@@ -1288,6 +1542,8 @@ QWidget *SettingsDialog::pageTts()
     m_ttsFilterRemoveBtn->setCursor(Qt::PointingHandCursor);
     m_ttsFilterClearBtn = new QPushButton("Wyczyść listę");
     m_ttsFilterClearBtn->setCursor(Qt::PointingHandCursor);
+    auto *loadDefaultsBtn = new QPushButton("Załaduj listę Twitch/TikTok/Kick");
+    loadDefaultsBtn->setCursor(Qt::PointingHandCursor);
     m_ttsFilterCount = hint("");
     connect(m_ttsFilterRemoveBtn, &QPushButton::clicked, this, &SettingsDialog::removeSelectedTtsFilterWords);
     connect(m_ttsFilterClearBtn, &QPushButton::clicked, this, [this] {
@@ -1296,9 +1552,28 @@ QWidget *SettingsDialog::pageTts()
         updateTtsFilterUi();
         markDirty();
     });
+    connect(loadDefaultsBtn, &QPushButton::clicked, this, [this] {
+        if (!m_ttsFilterList) return;
+        QSet<QString> existing;
+        for (int i = 0; i < m_ttsFilterList->count(); ++i)
+            existing.insert(m_ttsFilterList->item(i)->text().trimmed().toLower());
+        int added = 0;
+        for (const auto &v : EngineHost::instance().callArr("defaultTtsFilterWords")) {
+            const QString w = v.toString().trimmed();
+            if (w.isEmpty() || existing.contains(w.toLower())) continue;
+            existing.insert(w.toLower());
+            m_ttsFilterList->addItem(w);
+            ++added;
+        }
+        if (added > 0) {
+            updateTtsFilterUi();
+            markDirty();
+        }
+    });
     connect(m_ttsFilterList, &QListWidget::itemSelectionChanged, this, &SettingsDialog::updateTtsFilterUi);
     filterActions->addWidget(m_ttsFilterRemoveBtn);
     filterActions->addWidget(m_ttsFilterClearBtn);
+    filterActions->addWidget(loadDefaultsBtn);
     filterActions->addStretch(1);
     filterActions->addWidget(m_ttsFilterCount);
     f3->addRow("", filterActions);
@@ -1442,6 +1717,28 @@ QJsonObject SettingsDialog::result() const
     applyDevice("AudioOutput", "Desktop Audio", m_desktopDev->currentData().toString());
     applyDevice("AudioInput", "Microphone", m_micDev->currentData().toString());
     s["sources"] = sources;
+
+    s["globalDuckingEnabled"] = m_duckEnabled->isChecked();
+    s["globalDuckingInputDeviceId"] = m_duckInputCombo->currentData().toString();
+    s["globalDuckingAmountDb"] = double(m_duckAmount->value());
+    s["globalDuckingThresholdDb"] = double(m_duckThreshold->value());
+    s["globalDuckingKneeDb"] = double(m_duckKnee->value());
+    s["globalDuckingHysteresisDb"] = double(m_duckHysteresis->value());
+    s["globalDuckingTriggerDelayMs"] = m_duckTriggerDelay->value();
+    s["globalDuckingAttackMs"] = m_duckAttack->value();
+    s["globalDuckingHoldMs"] = m_duckHold->value();
+    s["globalDuckingReleaseMs"] = m_duckRelease->value();
+    s["globalDuckingSmoothCurve"] = m_duckSmoothCurve->isChecked();
+    if (m_duckTargetsList && (m_duckTargetsTouched || m_duckEnabled->isChecked())) {
+        QJsonArray targetIds;
+        for (int i = 0; i < m_duckTargetsList->count(); ++i) {
+            auto *it = m_duckTargetsList->item(i);
+            if (it->checkState() == Qt::Checked)
+                targetIds.append(it->data(Qt::UserRole).toString());
+        }
+        s["globalDuckingTargetsConfigured"] = true;
+        s["globalDuckingTargetIds"] = targetIds;
+    }
 
     QJsonObject hk;
     for (auto it = m_hotkeys.begin(); it != m_hotkeys.end(); ++it) {

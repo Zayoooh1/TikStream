@@ -13,6 +13,8 @@ class QComboBox;
 class QCheckBox;
 class QPushButton;
 class QKeySequenceEdit;
+class QProgressBar;
+class QTimer;
 
 class SettingsDialog : public QDialog
 {
@@ -72,8 +74,17 @@ private:
     QSpinBox *m_videoWidth = nullptr, *m_videoHeight = nullptr, *m_fps = nullptr, *m_transitionMs = nullptr, *m_dualW = nullptr, *m_dualH = nullptr;
     QCheckBox *m_dualCanvas = nullptr, *m_dualPreview = nullptr;
     QComboBox *m_dualRecordTarget = nullptr;
-    // audio
+    // audio & global auto-ducking
     QComboBox *m_desktopDev = nullptr, *m_micDev = nullptr;
+    QCheckBox *m_duckEnabled = nullptr, *m_duckSmoothCurve = nullptr;
+    QComboBox *m_duckInputCombo = nullptr, *m_duckPresetCombo = nullptr;
+    QSpinBox *m_duckAmount = nullptr, *m_duckThreshold = nullptr, *m_duckKnee = nullptr, *m_duckHysteresis = nullptr;
+    QSpinBox *m_duckTriggerDelay = nullptr, *m_duckAttack = nullptr, *m_duckHold = nullptr, *m_duckRelease = nullptr;
+    QListWidget *m_duckTargetsList = nullptr;
+    QProgressBar *m_duckMicBar = nullptr, *m_duckGrBar = nullptr;
+    QLabel *m_duckMicLabel = nullptr, *m_duckGrLabel = nullptr;
+    QTimer *m_duckPollTimer = nullptr;
+    bool m_duckTargetsTouched = false;
     // tts
     QCheckBox *m_ttsEnabled = nullptr, *m_ttsOnGift = nullptr, *m_ttsOnFollow = nullptr, *m_ttsOnChat = nullptr, *m_ttsChatAlwaysActive = nullptr;
     QCheckBox *m_ttsAllowEveryone = nullptr, *m_ttsAllowFollowers = nullptr, *m_ttsAllowSuperFans = nullptr, *m_ttsAllowModerators = nullptr;

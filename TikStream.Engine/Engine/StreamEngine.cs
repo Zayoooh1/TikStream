@@ -156,7 +156,22 @@ public sealed unsafe class StreamEngine : IDisposable
     public void ApplySettings(AppSettings s, AppSettings previous)
     {
         var copy = s.Clone();
+        bool globalDuckChanged =
+            copy.GlobalDuckingEnabled != previous.GlobalDuckingEnabled ||
+            copy.GlobalDuckingInputDeviceId != previous.GlobalDuckingInputDeviceId ||
+            copy.GlobalDuckingAmountDb != previous.GlobalDuckingAmountDb ||
+            copy.GlobalDuckingThresholdDb != previous.GlobalDuckingThresholdDb ||
+            copy.GlobalDuckingKneeDb != previous.GlobalDuckingKneeDb ||
+            copy.GlobalDuckingHysteresisDb != previous.GlobalDuckingHysteresisDb ||
+            copy.GlobalDuckingTriggerDelayMs != previous.GlobalDuckingTriggerDelayMs ||
+            copy.GlobalDuckingAttackMs != previous.GlobalDuckingAttackMs ||
+            copy.GlobalDuckingHoldMs != previous.GlobalDuckingHoldMs ||
+            copy.GlobalDuckingReleaseMs != previous.GlobalDuckingReleaseMs ||
+            copy.GlobalDuckingSmoothCurve != previous.GlobalDuckingSmoothCurve ||
+            copy.GlobalDuckingTargetsConfigured != previous.GlobalDuckingTargetsConfigured ||
+            !copy.GlobalDuckingTargetIds.SequenceEqual(previous.GlobalDuckingTargetIds);
         bool virtualAudioChanged =
+            globalDuckChanged ||
             copy.TtsVolume != previous.TtsVolume || copy.TtsMonitorVolume != previous.TtsMonitorVolume || copy.TtsMuted != previous.TtsMuted ||
             copy.TtsMonitorMode != previous.TtsMonitorMode || copy.TtsVertical != previous.TtsVertical || copy.TtsHorizontal != previous.TtsHorizontal ||
             copy.SoundboardVolume != previous.SoundboardVolume || copy.SoundboardMuted != previous.SoundboardMuted ||

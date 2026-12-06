@@ -35,11 +35,11 @@ public static unsafe class NativeApi
         try
         {
             // Read-only queries and render-queue commands do not wait on settings saves or output operations.
-            if (m is "listCameras" or "listAudioDevices" or "levels" or "stats" or "setItemTransform" or "setSelection"
+            if (m is "listCameras" or "listAudioDevices" or "levels" or "duckingStatus" or "stats" or "setItemTransform" or "setSelection"
                   or "setDualItemTransform" or "setDualSelection" or "setItemCrop"
                   or "checkUpdate" or "startUpdate" or "updateStatus" or "installUpdate" or "appVersion"
                   or "browserFrame" or "browserInteract" or "playAlertSound"
-                  or "listTtsVoices" or "ttsSpeak" or "ttsSkip" or "ttsClear"
+                  or "listTtsVoices" or "defaultTtsFilterWords" or "ttsSpeak" or "ttsSkip" or "ttsClear"
                   or "playSoundboardPad" or "stopSoundboard" or "getNowPlaying"
                   or "tiktokAccountStatus" or "tiktokQrBegin" or "tiktokQrPoll" or "tiktokQrCancel"
                   or "tiktokImportStudio" or "tiktokLogout" or "tiktokCheckCreateInfo" or "tiktokCreateRoom" or "tiktokFinishRoom")
@@ -391,6 +391,9 @@ public static unsafe class NativeApi
             case "levels":
                 return JsonSerializer.Serialize(Engine().Audio.Levels, Json);
 
+            case "duckingStatus":
+                return JsonSerializer.Serialize(Engine().Audio.GetDuckingStatus(), Json);
+
             case "stats":
                 return JsonSerializer.Serialize(Engine().Stats, Json);
 
@@ -460,6 +463,9 @@ public static unsafe class NativeApi
                 var provider = j["provider"]?.GetValue<string>();
                 return JsonSerializer.Serialize(TtsService.ListVoices(provider), Json);
             }
+
+            case "defaultTtsFilterWords":
+                return JsonSerializer.Serialize(TtsWordFilter.DefaultBannedWords, Json);
 
             case "ttsSpeak":
             {

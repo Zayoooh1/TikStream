@@ -10,6 +10,7 @@
 #include "SettingsDialog.h"
 #include "SoundboardWidget.h"
 #include "SourceTypes.h"
+#include "TipplyWidget.h"
 #include "Widgets.h"
 
 #include <windows.h>
@@ -379,37 +380,73 @@ bool newSourceOptions(QWidget *parent, const QString &type, const QJsonArray &ca
             });
             return QPair<QHBoxLayout *, QLineEdit *>{row, edit};
         };
+        auto *roleCombo = new QComboBox;
+        roleCombo->addItem("Gift Alert only", "gift");
+        roleCombo->addItem("Follow Alert only", "follow");
+        roleCombo->addItem("Combined (Gift + Follow)", "");
+        roleCombo->setCurrentIndex(0);
+
         auto *onGift = new QCheckBox("Enable Gift alerts");
         onGift->setChecked(true);
         auto [gImgRow, gImg] = makeFileRow("Select Gift Alert Image/GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG for Gift alert");
         auto [gSndRow, gSnd] = makeFileRow("Select Gift Alert Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV sound for Gift alert");
+        auto *gDur = new PaddedSpinBox;
+        gDur->setRange(2, 15); gDur->setSuffix(" s"); gDur->setValue(5);
+
         auto *onFollow = new QCheckBox("Enable Follow alerts");
-        onFollow->setChecked(true);
+        onFollow->setChecked(false);
         auto [fImgRow, fImg] = makeFileRow("Select Follow Alert Image/GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG for Follow alert");
         auto [fSndRow, fSnd] = makeFileRow("Select Follow Alert Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV sound for Follow alert");
-        auto *dur = new PaddedSpinBox;
-        dur->setRange(2, 15); dur->setSuffix(" s"); dur->setValue(5);
+        auto *fDur = new PaddedSpinBox;
+        fDur->setRange(2, 15); fDur->setSuffix(" s"); fDur->setValue(5);
+
         auto *vol = new PaddedSpinBox;
         vol->setRange(0, 100); vol->setSuffix(" %"); vol->setValue(100);
 
+        f->addRow("Alert Mode", roleCombo);
         f->addRow("", onGift);
         f->addRow("Gift Image/GIF", gImgRow);
         f->addRow("Gift Sound", gSndRow);
+        f->addRow("Gift Duration", gDur);
         f->addRow("", onFollow);
         f->addRow("Follow Image/GIF", fImgRow);
         f->addRow("Follow Sound", fSndRow);
-        f->addRow("Duration", dur);
+        f->addRow("Follow Duration", fDur);
         f->addRow("Sound Volume", vol);
-        layout->addWidget(hintLabel("Plays animated GIFs / images and MP3/WAV sounds in real time when someone follows or sends a gift on TikTok LIVE."));
+        layout->addWidget(hintLabel("Each Alert Box operates completely independently — Gift and Follow alerts have separate GIFs, sounds, durations, enable switches, and test buttons."));
 
-        collect = [&options, onGift, gImg, gSnd, onFollow, fImg, fSnd, dur, vol] {
-            options["alertOnGift"] = onGift->isChecked();
+        auto syncRole = [=] {
+            const QString r = roleCombo->currentData().toString();
+            const bool allowGift = (r != "follow");
+            const bool allowFollow = (r != "gift");
+            onGift->setEnabled(allowGift);
+            onFollow->setEnabled(allowFollow);
+            if (!allowGift) onGift->setChecked(false);
+            else if (r == "gift") onGift->setChecked(true);
+            if (!allowFollow) onFollow->setChecked(false);
+            else if (r == "follow") onFollow->setChecked(true);
+        };
+        QObject::connect(roleCombo, &QComboBox::currentIndexChanged, &dialog, syncRole);
+        syncRole();
+
+        collect = [&options, roleCombo, onGift, gImg, gSnd, gDur, onFollow, fImg, fSnd, fDur, vol] {
+            QString role = roleCombo->currentData().toString();
+            const bool gOn = onGift->isChecked() && role != "follow";
+            const bool fOn = onFollow->isChecked() && role != "gift";
+            if (role.isEmpty()) {
+                if (gOn && !fOn) role = "gift";
+                else if (fOn && !gOn) role = "follow";
+            }
+            options["alertRole"] = role;
+            options["alertOnGift"] = gOn;
             options["alertGiftImagePath"] = gImg->text().trimmed();
             options["alertGiftSoundPath"] = gSnd->text().trimmed();
-            options["alertOnFollow"] = onFollow->isChecked();
+            options["alertGiftDurationSec"] = gDur->value();
+            options["alertOnFollow"] = fOn;
             options["alertFollowImagePath"] = fImg->text().trimmed();
             options["alertFollowSoundPath"] = fSnd->text().trimmed();
-            options["alertDurationSec"] = dur->value();
+            options["alertFollowDurationSec"] = fDur->value();
+            options["alertDurationSec"] = (role == "follow") ? fDur->value() : gDur->value();
             options["alertVolume"] = vol->value() / 100.0;
             options["alertGiftVolume"] = vol->value() / 100.0;
             options["alertFollowVolume"] = vol->value() / 100.0;
@@ -486,29 +523,13 @@ MainWindow::MainWindow(int canvasW, int canvasH, const QString &gpuName)
     buildStatusBar();
     setupTray();
 
-    for (int si = 0; si < 2; ++si) {
-        m_alertSlots[si].timer = new QTimer(this);
-        m_alertSlots[si].timer->setSingleShot(true);
-        connect(m_alertSlots[si].timer, &QTimer::timeout, this, [this, si] {
-            auto &slot = m_alertSlots[si];
-            if (slot.movie) { slot.movie->stop(); delete slot.movie; slot.movie = nullptr; }
-            slot.kind.clear();
-            slot.user.clear();
-            slot.detail.clear();
-            ++slot.revision;
-            if (m_alertSlots[0].kind.isEmpty() && m_alertSlots[1].kind.isEmpty() && m_alertAnimTimer)
-                m_alertAnimTimer->stop();
-            updateAlertOverlays();
-            if (!slot.queue.isEmpty()) QTimer::singleShot(200, this, [this, si] { showNextAlert(si); });
-        });
-    }
     m_alertAnimTimer = new QTimer(this);
     m_alertAnimTimer->setTimerType(Qt::PreciseTimer);
     connect(m_alertAnimTimer, &QTimer::timeout, this, [this] {
         bool anyActive = false;
-        for (int si = 0; si < 2; ++si) {
-            if (!m_alertSlots[si].kind.isEmpty()) {
-                ++m_alertSlots[si].revision;
+        for (auto it = m_alertSlots.begin(); it != m_alertSlots.end(); ++it) {
+            if (!it.value().kind.isEmpty()) {
+                ++it.value().revision;
                 anyActive = true;
             }
         }
@@ -1003,7 +1024,11 @@ void MainWindow::buildDocks()
     mixScroll->setWidgetResizable(true);
     mixScroll->setFrameShape(QFrame::NoFrame);
     mixScroll->setWidget(mix);
-    auto *dMix = makeDock("Audio Mixer", "dockMixer", mixScroll, Qt::RightDockWidgetArea);
+    auto *btnAutoDuck = new QPushButton(themedIcon("sliders"), " Auto-Ducking…");
+    btnAutoDuck->setCursor(Qt::PointingHandCursor);
+    btnAutoDuck->setToolTip("Otwórz ustawienia płynnego Auto-Duckingu (wybór mikrofonu, podatnych źródeł, ataku, opóźnienia i powrotu).");
+    connect(btnAutoDuck, &QPushButton::clicked, this, [this] { openSettingsPage(QStringLiteral("Audio")); });
+    auto *dMix = makeDock("Audio Mixer", "dockMixer", withToolbar(mixScroll, {}, {btnAutoDuck}), Qt::RightDockWidgetArea);
 
     // ---------- Controls ----------
     auto *ctl = new QWidget;
@@ -1063,6 +1088,51 @@ void MainWindow::buildDocks()
     if (auto *pm = findChild<QMenu *>("panelsMenu"))
         pm->addAction(m_soundboardDock->toggleViewAction());
     m_soundboardDock->hide();
+
+    // ---------- Tipply Latest Donation Dock ----------
+    m_tipply = new TipplyWidget;
+    QString tipplyProfile = m_s["tipplyProfileUrl"].toString().trimmed();
+    if (tipplyProfile.isEmpty()) tipplyProfile = QStringLiteral("https://tipply.pl/@zayo");
+    QString tipplyWidget = m_s["tipplyWidgetUrl"].toString().trimmed();
+    if (tipplyWidget.isEmpty()) {
+        // Auto-detect an existing Tipply widget URL from any Browser Source in the user's scenes
+        for (const auto &v : sources()) {
+            const auto s = v.toObject();
+            if (s["type"].toString() != "Browser") continue;
+            const QString u = s["browserUrl"].toString().trimmed();
+            if (!TipplyWidget::extractWidgetUserId(u).isEmpty() && u.contains("tipply.pl", Qt::CaseInsensitive)) {
+                tipplyWidget = u;
+                break;
+            }
+        }
+    }
+    m_tipply->restoreLastDonation(
+        m_s["tipplyLastDonor"].toString(),
+        m_s["tipplyLastAmount"].toString(),
+        m_s["tipplyLastMessage"].toString(),
+        m_s["tipplyLastTimestamp"].toString());
+    m_tipply->configure(tipplyProfile, tipplyWidget);
+    connect(m_tipply, &TipplyWidget::profileUrlChanged, this, [this](const QString &url) {
+        m_s["tipplyProfileUrl"] = url;
+        applySoon();
+    });
+    connect(m_tipply, &TipplyWidget::widgetUrlChanged, this, [this](const QString &url) {
+        m_s["tipplyWidgetUrl"] = url;
+        applySoon();
+    });
+    connect(m_tipply, &TipplyWidget::latestDonationChanged, this,
+            [this](const QString &donor, const QString &amount, const QString &message, const QString &timestamp) {
+                m_s["tipplyLastDonor"] = donor;
+                m_s["tipplyLastAmount"] = amount;
+                m_s["tipplyLastMessage"] = message;
+                m_s["tipplyLastTimestamp"] = timestamp;
+                applySoon();
+            });
+    m_tipplyDock = makeDock("Tipply — Ostatni donejt", "dockTipply", m_tipply, Qt::LeftDockWidgetArea);
+    m_tipplyDock->setFeatures(m_tipplyDock->features() | QDockWidget::DockWidgetClosable);
+    if (auto *pm = findChild<QMenu *>("panelsMenu"))
+        pm->addAction(m_tipplyDock->toggleViewAction());
+    splitDockWidget(dSources, m_tipplyDock, Qt::Vertical);
 
     splitDockWidget(dProps, dMix, Qt::Vertical);
     splitDockWidget(dMix, dCtl, Qt::Vertical);
@@ -1415,20 +1485,7 @@ void MainWindow::buildProperties(QWidget *host)
     m_pages->addWidget(pageColor());
     m_pages->addWidget(pageMedia());
     m_pages->addWidget(pageBrowser());
-    {
-        auto *abHint = new QWidget;
-        auto *av = new QVBoxLayout(abHint);
-        av->setContentsMargins(0, 4, 0, 4);
-        av->setSpacing(8);
-        av->addWidget(hintLabel("TikTok LIVE Alert Box settings are always available in the \"TikTok LIVE Alerts\" dock."));
-        auto *showBtn = new QPushButton("Show TikTok LIVE Alerts Dock");
-        showBtn->setCursor(Qt::PointingHandCursor);
-        connect(showBtn, &QPushButton::clicked, this, [this] {
-            if (m_alertBoxDock) { m_alertBoxDock->show(); m_alertBoxDock->raise(); }
-        });
-        av->addWidget(showBtn);
-        m_pages->addWidget(abHint);
-    }
+    m_pages->addWidget(pageAlertBoxProperties());
     m_pages->addWidget(pageChatOverlay());
     m_pages->addWidget(pageGoalBar());
     m_pages->addWidget(pageNowPlaying());
@@ -1897,27 +1954,46 @@ QWidget *MainWindow::pageBrowser()
     return w;
 }
 
+bool MainWindow::alertSourceAcceptsKind(const QJsonObject &src, const QString &kind) const
+{
+    if (src["type"].toString() != "AlertBox") return false;
+    const QString k = kind.trimmed().toLower();
+    const QString role = src["alertRole"].toString().trimmed().toLower();
+    if (k == "gift") {
+        if (role == "follow") return false;
+        return src["alertOnGift"].toBool(true);
+    }
+    if (k == "follow") {
+        if (role == "gift") return false;
+        return src["alertOnFollow"].toBool(true);
+    }
+    return false;
+}
+
 QJsonObject MainWindow::alertBoxSource(const QString &role) const
 {
-    auto matches = [&](const QJsonObject &s) {
+    const QString want = role.trimmed().toLower();
+    auto matchesPass = [&](const QJsonObject &s, int pass) -> bool {
         if (s["type"].toString() != "AlertBox") return false;
-        if (role.isEmpty()) return true;
-        const QString r = s["alertRole"].toString();
-        return r == role || r.isEmpty();
+        if (want.isEmpty()) return true;
+        const QString r = s["alertRole"].toString().trimmed().toLower();
+        // Never cross-match an explicitly role-locked source with the opposite role!
+        if (!r.isEmpty() && r != want) return false;
+        const bool gOn = s["alertOnGift"].toBool(r != "follow");
+        const bool fOn = s["alertOnFollow"].toBool(r != "gift");
+        if (pass == 0) return r == want;
+        if (pass == 1) return r.isEmpty() && ((want == "gift" && gOn && !fOn) || (want == "follow" && fOn && !gOn));
+        if (pass == 2) return r.isEmpty() && ((want == "gift" && gOn) || (want == "follow" && fOn));
+        return r.isEmpty() && !((want == "gift" && !gOn && fOn) || (want == "follow" && !fOn && gOn));
     };
-    // Prefer an exact role match in the active scene, then any match in active scene, then global sources.
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 4; ++pass) {
         for (const auto &v : activeScene()["items"].toArray()) {
             const auto s = sourceById(v.toObject()["sourceId"].toString());
-            if (!matches(s)) continue;
-            if (pass == 0 && !role.isEmpty() && s["alertRole"].toString() != role) continue;
-            return s;
+            if (matchesPass(s, pass)) return s;
         }
         for (const auto &v : sources()) {
             const auto s = v.toObject();
-            if (!matches(s)) continue;
-            if (pass == 0 && !role.isEmpty() && s["alertRole"].toString() != role) continue;
-            return s;
+            if (matchesPass(s, pass)) return s;
         }
     }
     return {};
@@ -1926,7 +2002,6 @@ QJsonObject MainWindow::alertBoxSource(const QString &role) const
 void MainWindow::editAlertBoxSource(const QString &role, const std::function<void(QJsonObject &)> &fn)
 {
     if (role.isEmpty()) {
-        // Apply to all AlertBox sources (e.g. shared Duration setting)
         QJsonArray arr = sources();
         bool changed = false;
         for (int i = 0; i < arr.size(); ++i) {
@@ -1941,31 +2016,63 @@ void MainWindow::editAlertBoxSource(const QString &role, const std::function<voi
     }
     QJsonObject s = alertBoxSource(role);
     if (s.isEmpty()) return;
+    const QString sid = s["id"].toString();
     fn(s);
     setSource(s);
+    stopSourceAlertIfIncompatible(sid);
+    if (selectedSource()["id"].toString() == sid) loadProperties();
+    m_mixerSignature.clear();
+    rebuildMixer();
     applySoon();
 }
 
 void MainWindow::ensureSeparateAlertBoxes()
 {
-    // Migrate legacy combined AlertBox (alertRole == "") into independent Gift Alert & Follow Alert sources
-    // so users can position and resize Gift and Follow alerts separately on every scene.
+    // Migrate legacy combined AlertBox (alertRole == "") cleanly:
+    // - If only Gift is enabled -> assign role "gift"
+    // - If only Follow is enabled -> assign role "follow"
+    // - If both are enabled (legacy combined box) -> split into independent Gift Alert & Follow Alert sources
     QJsonArray srcs = sources();
     QJsonArray scs = scenes();
     bool changed = false;
-    for (int i = 0; i < srcs.size(); ++i) {
+    const int origCount = srcs.size();
+    for (int i = 0; i < origCount; ++i) {
         QJsonObject s = srcs[i].toObject();
         if (s["type"].toString() != "AlertBox") continue;
-        if (!s["alertRole"].toString().isEmpty()) continue;
+        if (!s["alertRole"].toString().trimmed().isEmpty()) continue;
+
+        const bool gOn = s["alertOnGift"].toBool(true);
+        const bool fOn = s["alertOnFollow"].toBool(true);
+        if (gOn && !fOn) {
+            s["alertRole"] = "gift";
+            srcs[i] = s;
+            changed = true;
+            continue;
+        }
+        if (!gOn && fOn) {
+            s["alertRole"] = "follow";
+            srcs[i] = s;
+            changed = true;
+            continue;
+        }
+        if (!gOn && !fOn) continue;
 
         const QString origId = s["id"].toString();
         const QString followId = newId();
         QJsonObject followSrc = s;
         followSrc["id"] = followId;
         followSrc["alertRole"] = "follow";
+        followSrc["alertOnGift"] = false;
+        followSrc["alertOnFollow"] = true;
+        followSrc["alertGiftImagePath"] = "";
+        followSrc["alertGiftSoundPath"] = "";
         followSrc["name"] = "TikTok Follow Alert";
 
         s["alertRole"] = "gift";
+        s["alertOnGift"] = true;
+        s["alertOnFollow"] = false;
+        s["alertFollowImagePath"] = "";
+        s["alertFollowSoundPath"] = "";
         if (s["name"].toString().isEmpty() || s["name"].toString() == "TikTok LIVE Alert Box")
             s["name"] = "TikTok Gift Alert";
         srcs[i] = s;
@@ -2007,35 +2114,47 @@ void MainWindow::loadAlertBoxDock()
     if (!m_alertBoxForm || !m_alertBoxEmpty) return;
     const QJsonObject giftSrc = alertBoxSource("gift");
     const QJsonObject followSrc = alertBoxSource("follow");
-    const QJsonObject anySrc = !giftSrc.isEmpty() ? giftSrc : followSrc;
-    const bool has = !anySrc.isEmpty();
-    m_alertBoxEmpty->setVisible(!has);
-    m_alertBoxForm->setVisible(has);
-    if (!has) return;
+    const bool hasGift = !giftSrc.isEmpty();
+    const bool hasFollow = !followSrc.isEmpty();
+    const bool hasAny = hasGift || hasFollow;
+    m_alertBoxEmpty->setVisible(!hasAny);
+    m_alertBoxForm->setVisible(hasAny);
+    if (!hasAny) return;
 
     const bool prevLoading = m_loading;
     m_loading = true;
-    const QJsonObject &g = !giftSrc.isEmpty() ? giftSrc : anySrc;
-    const QJsonObject &fl = !followSrc.isEmpty() ? followSrc : anySrc;
-    const QString gFallbackImg = g["alertImagePath"].toString();
-    const QString gFallbackSnd = g["alertSoundPath"].toString();
-    const QString fFallbackImg = fl["alertImagePath"].toString();
-    const QString fFallbackSnd = fl["alertSoundPath"].toString();
-    m_alertGiftImage->setText(g["alertGiftImagePath"].toString().isEmpty() ? gFallbackImg : g["alertGiftImagePath"].toString());
-    m_alertGiftSound->setText(g["alertGiftSoundPath"].toString().isEmpty() ? gFallbackSnd : g["alertGiftSoundPath"].toString());
-    m_alertFollowImage->setText(fl["alertFollowImagePath"].toString().isEmpty() ? fFallbackImg : fl["alertFollowImagePath"].toString());
-    m_alertFollowSound->setText(fl["alertFollowSoundPath"].toString().isEmpty() ? fFallbackSnd : fl["alertFollowSoundPath"].toString());
-    m_alertDuration->setValue(anySrc["alertDurationSec"].toInt(5));
-    const double gFallbackVol = g.value("alertVolume").toDouble(1.0);
-    const double fFallbackVol = fl.value("alertVolume").toDouble(1.0);
-    const double gFallbackMon = g.value("alertMonitorVolume").toDouble(1.0);
-    const double fFallbackMon = fl.value("alertMonitorVolume").toDouble(1.0);
-    m_alertGiftVolume->setValue(qRound(g.value("alertGiftVolume").toDouble(gFallbackVol) * 100.0));
-    m_alertGiftMonitorVolume->setValue(qRound(g.value("alertGiftMonitorVolume").toDouble(gFallbackMon) * 100.0));
-    m_alertFollowVolume->setValue(qRound(fl.value("alertFollowVolume").toDouble(fFallbackVol) * 100.0));
-    m_alertFollowMonitorVolume->setValue(qRound(fl.value("alertFollowMonitorVolume").toDouble(fFallbackMon) * 100.0));
-    m_alertOnGift->setChecked(g["alertOnGift"].toBool(true));
-    m_alertOnFollow->setChecked(fl["alertOnFollow"].toBool(true));
+    if (hasGift) {
+        const QString gFallbackImg = giftSrc["alertImagePath"].toString();
+        const QString gFallbackSnd = giftSrc["alertSoundPath"].toString();
+        m_alertGiftImage->setText(giftSrc["alertGiftImagePath"].toString().isEmpty() ? gFallbackImg : giftSrc["alertGiftImagePath"].toString());
+        m_alertGiftSound->setText(giftSrc["alertGiftSoundPath"].toString().isEmpty() ? gFallbackSnd : giftSrc["alertGiftSoundPath"].toString());
+        m_alertGiftDuration->setValue(std::clamp(giftSrc["alertGiftDurationSec"].toInt(giftSrc["alertDurationSec"].toInt(5)), 2, 15));
+        const double gFallbackVol = giftSrc.value("alertVolume").toDouble(1.0);
+        const double gFallbackMon = giftSrc.value("alertMonitorVolume").toDouble(1.0);
+        m_alertGiftVolume->setValue(qRound(giftSrc.value("alertGiftVolume").toDouble(gFallbackVol) * 100.0));
+        m_alertGiftMonitorVolume->setValue(qRound(giftSrc.value("alertGiftMonitorVolume").toDouble(gFallbackMon) * 100.0));
+        m_alertOnGift->setChecked(giftSrc["alertOnGift"].toBool(true));
+    } else {
+        m_alertOnGift->setChecked(false);
+        m_alertGiftImage->clear();
+        m_alertGiftSound->clear();
+    }
+    if (hasFollow) {
+        const QString fFallbackImg = followSrc["alertImagePath"].toString();
+        const QString fFallbackSnd = followSrc["alertSoundPath"].toString();
+        m_alertFollowImage->setText(followSrc["alertFollowImagePath"].toString().isEmpty() ? fFallbackImg : followSrc["alertFollowImagePath"].toString());
+        m_alertFollowSound->setText(followSrc["alertFollowSoundPath"].toString().isEmpty() ? fFallbackSnd : followSrc["alertFollowSoundPath"].toString());
+        m_alertFollowDuration->setValue(std::clamp(followSrc["alertFollowDurationSec"].toInt(followSrc["alertDurationSec"].toInt(5)), 2, 15));
+        const double fFallbackVol = followSrc.value("alertVolume").toDouble(1.0);
+        const double fFallbackMon = followSrc.value("alertMonitorVolume").toDouble(1.0);
+        m_alertFollowVolume->setValue(qRound(followSrc.value("alertFollowVolume").toDouble(fFallbackVol) * 100.0));
+        m_alertFollowMonitorVolume->setValue(qRound(followSrc.value("alertFollowMonitorVolume").toDouble(fFallbackMon) * 100.0));
+        m_alertOnFollow->setChecked(followSrc["alertOnFollow"].toBool(true));
+    } else {
+        m_alertOnFollow->setChecked(false);
+        m_alertFollowImage->clear();
+        m_alertFollowSound->clear();
+    }
     m_loading = prevLoading;
 }
 
@@ -2051,16 +2170,37 @@ QWidget *MainWindow::pageAlertBox()
     ov->addWidget(m_alertBoxEmpty);
 
     m_alertBoxForm = new QWidget;
-    auto *f = form(m_alertBoxForm);
+    auto *fv = new QVBoxLayout(m_alertBoxForm);
+    fv->setContentsMargins(0, 0, 0, 0);
+    fv->setSpacing(10);
 
-    auto addPicker = [&](const QString &role, const QString &rowLabel, QLineEdit *&edit, const QString &title, const QString &filter, const QString &placeholder, const char *jsonKey) {
+    auto makeSection = [&](const QString &heading) -> QFormLayout * {
+        auto *box = new QFrame;
+        box->setObjectName("card");
+        auto *bv = new QVBoxLayout(box);
+        bv->setContentsMargins(10, 8, 10, 10);
+        bv->setSpacing(6);
+        auto *lbl = new QLabel(heading);
+        lbl->setObjectName("cardTitle");
+        bv->addWidget(lbl);
+        auto *fl = new QFormLayout;
+        fl->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        fl->setHorizontalSpacing(10);
+        fl->setVerticalSpacing(6);
+        fl->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+        bv->addLayout(fl);
+        fv->addWidget(box);
+        return fl;
+    };
+
+    auto addPicker = [&](QFormLayout *targetForm, const QString &role, const QString &rowLabel, QLineEdit *&edit, const QString &title, const QString &filter, const QString &placeholder, const char *jsonKey) {
         auto *row = new QHBoxLayout();
         edit = new QLineEdit;
         edit->setPlaceholderText(placeholder);
         auto *btn = new QPushButton("Browse…");
         row->addWidget(edit, 1);
         row->addWidget(btn);
-        f->addRow(rowLabel, row);
+        targetForm->addRow(rowLabel, row);
         connect(btn, &QPushButton::clicked, this, [this, role, edit, title, filter, jsonKey] {
             const QString p = QFileDialog::getOpenFileName(this, title, {}, filter);
             if (p.isEmpty()) return;
@@ -2073,62 +2213,68 @@ QWidget *MainWindow::pageAlertBox()
         });
     };
 
+    // --- Independent Gift Alert section ---
+    auto *fg = makeSection("Gift Alert");
     m_alertOnGift = new QCheckBox("Enable Gift alerts");
-    f->addRow("", m_alertOnGift);
-    addPicker("gift", "Gift Image/GIF", m_alertGiftImage, "Select Gift Image / GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG", "alertGiftImagePath");
-    addPicker("gift", "Gift Sound", m_alertGiftSound, "Select Gift Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV", "alertGiftSoundPath");
+    fg->addRow("", m_alertOnGift);
+    addPicker(fg, "gift", "Image / GIF", m_alertGiftImage, "Select Gift Image / GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG", "alertGiftImagePath");
+    addPicker(fg, "gift", "Sound", m_alertGiftSound, "Select Gift Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV", "alertGiftSoundPath");
+    m_alertGiftDuration = new PaddedSpinBox;
+    m_alertGiftDuration->setRange(2, 15);
+    m_alertGiftDuration->setSuffix(" s");
+    fg->addRow("Duration", m_alertGiftDuration);
     m_alertGiftVolume = new PaddedSpinBox;
     m_alertGiftVolume->setRange(0, 200);
     m_alertGiftVolume->setSingleStep(5);
     m_alertGiftVolume->setSuffix(" %");
     m_alertGiftVolume->setToolTip("Głośność alertu Gift dla widzów na streamie (100% = 0 dB, do +54 dB).");
-    f->addRow("Gift — Widzowie (LIVE)", m_alertGiftVolume);
-
+    fg->addRow("Widzowie (LIVE)", m_alertGiftVolume);
     m_alertGiftMonitorVolume = new PaddedSpinBox;
     m_alertGiftMonitorVolume->setRange(0, 200);
     m_alertGiftMonitorVolume->setSingleStep(5);
     m_alertGiftMonitorVolume->setSuffix(" %");
     m_alertGiftMonitorVolume->setToolTip("Niezależna głośność odsłuchu alertu Gift w Twoich słuchawkach.");
-    f->addRow("Gift — Odsłuch (Ty)", m_alertGiftMonitorVolume);
+    fg->addRow("Odsłuch (Ty)", m_alertGiftMonitorVolume);
+    auto *testGift = new QPushButton("Test Gift Alert");
+    testGift->setCursor(Qt::PointingHandCursor);
+    fg->addRow("", testGift);
 
+    // --- Independent Follow Alert section ---
+    auto *ff = makeSection("Follow Alert");
     m_alertOnFollow = new QCheckBox("Enable Follow alerts");
-    f->addRow("", m_alertOnFollow);
-    addPicker("follow", "Follow Image/GIF", m_alertFollowImage, "Select Follow Image / GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG", "alertFollowImagePath");
-    addPicker("follow", "Follow Sound", m_alertFollowSound, "Select Follow Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV", "alertFollowSoundPath");
+    ff->addRow("", m_alertOnFollow);
+    addPicker(ff, "follow", "Image / GIF", m_alertFollowImage, "Select Follow Image / GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG", "alertFollowImagePath");
+    addPicker(ff, "follow", "Sound", m_alertFollowSound, "Select Follow Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV", "alertFollowSoundPath");
+    m_alertFollowDuration = new PaddedSpinBox;
+    m_alertFollowDuration->setRange(2, 15);
+    m_alertFollowDuration->setSuffix(" s");
+    ff->addRow("Duration", m_alertFollowDuration);
     m_alertFollowVolume = new PaddedSpinBox;
     m_alertFollowVolume->setRange(0, 200);
     m_alertFollowVolume->setSingleStep(5);
     m_alertFollowVolume->setSuffix(" %");
     m_alertFollowVolume->setToolTip("Głośność alertu Follow dla widzów na streamie (100% = 0 dB, do +54 dB).");
-    f->addRow("Follow — Widzowie (LIVE)", m_alertFollowVolume);
-
+    ff->addRow("Widzowie (LIVE)", m_alertFollowVolume);
     m_alertFollowMonitorVolume = new PaddedSpinBox;
     m_alertFollowMonitorVolume->setRange(0, 200);
     m_alertFollowMonitorVolume->setSingleStep(5);
     m_alertFollowMonitorVolume->setSuffix(" %");
     m_alertFollowMonitorVolume->setToolTip("Niezależna głośność odsłuchu alertu Follow w Twoich słuchawkach.");
-    f->addRow("Follow — Odsłuch (Ty)", m_alertFollowMonitorVolume);
-
-    m_alertDuration = new PaddedSpinBox;
-    m_alertDuration->setRange(2, 15);
-    m_alertDuration->setSuffix(" s");
-    f->addRow("Duration", m_alertDuration);
-
-    auto *testRow = new QHBoxLayout();
-    auto *testGift = new QPushButton("Test Gift Alert");
+    ff->addRow("Odsłuch (Ty)", m_alertFollowMonitorVolume);
     auto *testFollow = new QPushButton("Test Follow Alert");
-    testGift->setCursor(Qt::PointingHandCursor);
     testFollow->setCursor(Qt::PointingHandCursor);
-    testRow->addWidget(testGift);
-    testRow->addWidget(testFollow);
-    f->addRow("", testRow);
-    f->addRow("", hintLabel("Gift Alert and Follow Alert can be moved and resized independently on every scene."));
+    ff->addRow("", testFollow);
+
+    fv->addWidget(hintLabel("Gift and Follow alerts are completely independent — click any Alert Box in Sources to edit that specific source in Properties."));
 
     ov->addWidget(m_alertBoxForm);
     ov->addStretch(1);
 
-    connect(m_alertDuration, &QSpinBox::valueChanged, this, [this](int v) {
-        if (!m_loading) editAlertBoxSource({}, [v](QJsonObject &s) { s["alertDurationSec"] = v; });
+    connect(m_alertGiftDuration, &QSpinBox::valueChanged, this, [this](int v) {
+        if (!m_loading) editAlertBoxSource("gift", [v](QJsonObject &s) { s["alertGiftDurationSec"] = v; s["alertDurationSec"] = v; });
+    });
+    connect(m_alertFollowDuration, &QSpinBox::valueChanged, this, [this](int v) {
+        if (!m_loading) editAlertBoxSource("follow", [v](QJsonObject &s) { s["alertFollowDurationSec"] = v; s["alertDurationSec"] = v; });
     });
     connect(m_alertGiftVolume, &QSpinBox::valueChanged, this, [this](int v) {
         if (m_loading) return;
@@ -2163,6 +2309,203 @@ QWidget *MainWindow::pageAlertBox()
     connect(testGift, &QPushButton::clicked, this, [this] { triggerAlert("gift", "alex_gg", "🎁 Rose ×10"); });
     connect(testFollow, &QPushButton::clicked, this, [this] { triggerAlert("follow", "maya_live", "just followed!"); });
     return outer;
+}
+
+QWidget *MainWindow::pageAlertBoxProperties()
+{
+    auto *w = new QWidget;
+    auto *root = new QVBoxLayout(w);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(8);
+
+    auto *topForm = new QFormLayout;
+    topForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    topForm->setHorizontalSpacing(10);
+    topForm->setVerticalSpacing(6);
+    topForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    m_propAlertRole = new QComboBox;
+    m_propAlertRole->addItem("Gift Alert only", "gift");
+    m_propAlertRole->addItem("Follow Alert only", "follow");
+    m_propAlertRole->addItem("Combined (Gift + Follow)", "");
+    topForm->addRow("Alert Mode", m_propAlertRole);
+    root->addLayout(topForm);
+
+    auto addPropPicker = [&](QFormLayout *fl, const QString &label, QLineEdit *&edit, const QString &title, const QString &filter, const QString &ph, const char *key) {
+        auto *row = new QHBoxLayout;
+        edit = new QLineEdit;
+        edit->setPlaceholderText(ph);
+        auto *btn = new QPushButton("Browse…");
+        row->addWidget(edit, 1);
+        row->addWidget(btn);
+        fl->addRow(label, row);
+        connect(btn, &QPushButton::clicked, this, [this, edit, title, filter, key] {
+            const QString p = QFileDialog::getOpenFileName(this, title, {}, filter);
+            if (p.isEmpty()) return;
+            const QString nat = QDir::toNativeSeparators(p);
+            edit->setText(nat);
+            editSource([nat, key](QJsonObject &s) { s[key] = nat; });
+            loadAlertBoxDock();
+        });
+        connect(edit, &QLineEdit::editingFinished, this, [this, edit, key] {
+            if (m_loading) return;
+            const QString val = edit->text().trimmed();
+            editSource([val, key](QJsonObject &s) { s[key] = val; });
+            loadAlertBoxDock();
+        });
+    };
+
+    // Gift group (per selected AlertBox source)
+    m_propAlertGiftGroup = new QFrame;
+    m_propAlertGiftGroup->setObjectName("card");
+    auto *gv = new QVBoxLayout(m_propAlertGiftGroup);
+    gv->setContentsMargins(8, 6, 8, 8);
+    gv->setSpacing(6);
+    auto *fg = new QFormLayout;
+    fg->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    fg->setHorizontalSpacing(8);
+    fg->setVerticalSpacing(6);
+    fg->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    m_propAlertOnGift = new QCheckBox("Enable Gift alerts");
+    fg->addRow("", m_propAlertOnGift);
+    addPropPicker(fg, "Gift GIF/Img", m_propAlertGiftImage, "Select Gift Image / GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG", "alertGiftImagePath");
+    addPropPicker(fg, "Gift Sound", m_propAlertGiftSound, "Select Gift Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV", "alertGiftSoundPath");
+    m_propAlertGiftDuration = new PaddedSpinBox;
+    m_propAlertGiftDuration->setRange(2, 15);
+    m_propAlertGiftDuration->setSuffix(" s");
+    fg->addRow("Gift Duration", m_propAlertGiftDuration);
+    m_propAlertGiftVolume = new PaddedSpinBox;
+    m_propAlertGiftVolume->setRange(0, 200);
+    m_propAlertGiftVolume->setSingleStep(5);
+    m_propAlertGiftVolume->setSuffix(" %");
+    fg->addRow("Gift LIVE Vol", m_propAlertGiftVolume);
+    m_propAlertGiftMonitorVolume = new PaddedSpinBox;
+    m_propAlertGiftMonitorVolume->setRange(0, 200);
+    m_propAlertGiftMonitorVolume->setSingleStep(5);
+    m_propAlertGiftMonitorVolume->setSuffix(" %");
+    fg->addRow("Gift Monitor", m_propAlertGiftMonitorVolume);
+    auto *propTestGift = new QPushButton("Test Gift (this source)");
+    propTestGift->setCursor(Qt::PointingHandCursor);
+    fg->addRow("", propTestGift);
+    gv->addLayout(fg);
+    root->addWidget(m_propAlertGiftGroup);
+
+    // Follow group (per selected AlertBox source)
+    m_propAlertFollowGroup = new QFrame;
+    m_propAlertFollowGroup->setObjectName("card");
+    auto *flv = new QVBoxLayout(m_propAlertFollowGroup);
+    flv->setContentsMargins(8, 6, 8, 8);
+    flv->setSpacing(6);
+    auto *ff = new QFormLayout;
+    ff->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    ff->setHorizontalSpacing(8);
+    ff->setVerticalSpacing(6);
+    ff->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+    m_propAlertOnFollow = new QCheckBox("Enable Follow alerts");
+    ff->addRow("", m_propAlertOnFollow);
+    addPropPicker(ff, "Follow GIF/Img", m_propAlertFollowImage, "Select Follow Image / GIF", "Images & GIFs (*.gif *.png *.jpg *.jpeg *.webp)", "GIF / PNG / JPG", "alertFollowImagePath");
+    addPropPicker(ff, "Follow Sound", m_propAlertFollowSound, "Select Follow Sound", "Audio (*.mp3 *.wav)", "MP3 / WAV", "alertFollowSoundPath");
+    m_propAlertFollowDuration = new PaddedSpinBox;
+    m_propAlertFollowDuration->setRange(2, 15);
+    m_propAlertFollowDuration->setSuffix(" s");
+    ff->addRow("Follow Duration", m_propAlertFollowDuration);
+    m_propAlertFollowVolume = new PaddedSpinBox;
+    m_propAlertFollowVolume->setRange(0, 200);
+    m_propAlertFollowVolume->setSingleStep(5);
+    m_propAlertFollowVolume->setSuffix(" %");
+    ff->addRow("Follow LIVE Vol", m_propAlertFollowVolume);
+    m_propAlertFollowMonitorVolume = new PaddedSpinBox;
+    m_propAlertFollowMonitorVolume->setRange(0, 200);
+    m_propAlertFollowMonitorVolume->setSingleStep(5);
+    m_propAlertFollowMonitorVolume->setSuffix(" %");
+    ff->addRow("Follow Monitor", m_propAlertFollowMonitorVolume);
+    auto *propTestFollow = new QPushButton("Test Follow (this source)");
+    propTestFollow->setCursor(Qt::PointingHandCursor);
+    ff->addRow("", propTestFollow);
+    flv->addLayout(ff);
+    root->addWidget(m_propAlertFollowGroup);
+
+    connect(m_propAlertRole, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_loading) return;
+        const QString role = m_propAlertRole->currentData().toString();
+        const QString sid = selectedSource()["id"].toString();
+        editSource([role](QJsonObject &s) {
+            s["alertRole"] = role;
+            if (role == "gift") { s["alertOnGift"] = true; s["alertOnFollow"] = false; }
+            else if (role == "follow") { s["alertOnGift"] = false; s["alertOnFollow"] = true; }
+        });
+        stopSourceAlertIfIncompatible(sid);
+        m_mixerSignature.clear();
+        rebuildMixer();
+        loadProperties();
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertOnGift, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_loading) return;
+        const QString sid = selectedSource()["id"].toString();
+        editSource([on](QJsonObject &s) { s["alertOnGift"] = on; });
+        stopSourceAlertIfIncompatible(sid);
+        m_mixerSignature.clear();
+        rebuildMixer();
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertOnFollow, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_loading) return;
+        const QString sid = selectedSource()["id"].toString();
+        editSource([on](QJsonObject &s) { s["alertOnFollow"] = on; });
+        stopSourceAlertIfIncompatible(sid);
+        m_mixerSignature.clear();
+        rebuildMixer();
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertGiftDuration, &QSpinBox::valueChanged, this, [this](int v) {
+        if (m_loading) return;
+        editSource([v](QJsonObject &s) { s["alertGiftDurationSec"] = v; s["alertDurationSec"] = v; });
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertFollowDuration, &QSpinBox::valueChanged, this, [this](int v) {
+        if (m_loading) return;
+        editSource([v](QJsonObject &s) { s["alertFollowDurationSec"] = v; s["alertDurationSec"] = v; });
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertGiftVolume, &QSpinBox::valueChanged, this, [this](int v) {
+        if (m_loading) return;
+        const QString sid = selectedSource()["id"].toString();
+        editSource([v](QJsonObject &s) { s["alertGiftVolume"] = v / 100.0; });
+        if (m_strips.contains(sid + ":gift")) {
+            QSignalBlocker b(m_strips[sid + ":gift"].slider);
+            m_strips[sid + ":gift"].slider->setValue(v);
+        }
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertGiftMonitorVolume, &QSpinBox::valueChanged, this, [this](int v) {
+        if (m_loading) return;
+        editSource([v](QJsonObject &s) { s["alertGiftMonitorVolume"] = v / 100.0; });
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertFollowVolume, &QSpinBox::valueChanged, this, [this](int v) {
+        if (m_loading) return;
+        const QString sid = selectedSource()["id"].toString();
+        editSource([v](QJsonObject &s) { s["alertFollowVolume"] = v / 100.0; });
+        if (m_strips.contains(sid + ":follow")) {
+            QSignalBlocker b(m_strips[sid + ":follow"].slider);
+            m_strips[sid + ":follow"].slider->setValue(v);
+        }
+        loadAlertBoxDock();
+    });
+    connect(m_propAlertFollowMonitorVolume, &QSpinBox::valueChanged, this, [this](int v) {
+        if (m_loading) return;
+        editSource([v](QJsonObject &s) { s["alertFollowMonitorVolume"] = v / 100.0; });
+        loadAlertBoxDock();
+    });
+    connect(propTestGift, &QPushButton::clicked, this, [this] {
+        const QString sid = selectedSource()["id"].toString();
+        if (!sid.isEmpty()) triggerAlertForSource(sid, "gift", "alex_gg", "🎁 Rose ×10");
+    });
+    connect(propTestFollow, &QPushButton::clicked, this, [this] {
+        const QString sid = selectedSource()["id"].toString();
+        if (!sid.isEmpty()) triggerAlertForSource(sid, "follow", "maya_live", "just followed!");
+    });
+    return w;
 }
 
 QWidget *MainWindow::pageChatOverlay()
@@ -2818,13 +3161,15 @@ void MainWindow::openAudioFiltersDialog(const QString &sourceId)
         trigCombo->setCurrentIndex(std::max(0, trigCombo->findData(curTrig)));
         f->addRow("Trigger Mic", trigCombo);
 
-        f->addRow("Ducking Amount", makeDbRow(-30, 0, qRound(src["duckingAmountDb"].toDouble(-12)), "duckingAmountDb", false));
-        f->addRow("Threshold", makeDbRow(-60, 0, qRound(src["duckingThresholdDb"].toDouble(-32)), "duckingThresholdDb", false));
+        f->addRow("Ducking Amount", makeDbRow(-36, 0, qRound(src["duckingAmountDb"].toDouble(-10)), "duckingAmountDb", false));
+        f->addRow("Threshold", makeDbRow(-60, 0, qRound(src["duckingThresholdDb"].toDouble(-34)), "duckingThresholdDb", false));
+        f->addRow("Soft Knee", makeDbRow(0, 18, qRound(src["duckingKneeDb"].toDouble(6)), "duckingKneeDb", false));
+        f->addRow("Hysteresis", makeDbRow(0, 10, qRound(src["duckingHysteresisDb"].toDouble(3)), "duckingHysteresisDb", false));
 
         auto *timingWrap = new QWidget;
-        auto *timingRow = new QHBoxLayout(timingWrap);
-        timingRow->setContentsMargins(0, 0, 0, 0);
-        timingRow->setSpacing(8);
+        auto *timingGrid = new QVBoxLayout(timingWrap);
+        timingGrid->setContentsMargins(0, 0, 0, 0);
+        timingGrid->setSpacing(6);
         auto makeMsSpin = [&](int minMs, int maxMs, int step, int defVal, const QString &key) {
             auto *sp = new QSpinBox;
             sp->setRange(minMs, maxMs);
@@ -2838,15 +3183,33 @@ void MainWindow::openAudioFiltersDialog(const QString &sourceId)
             connect(sp, &QSpinBox::editingFinished, sp, &QWidget::clearFocus);
             return sp;
         };
-        timingRow->addWidget(new QLabel("Attack"));
-        timingRow->addWidget(makeMsSpin(5, 500, 5, 30, "duckingAttackMs"));
-        timingRow->addWidget(new QLabel("Hold"));
-        timingRow->addWidget(makeMsSpin(0, 1000, 10, 150, "duckingHoldMs"));
-        timingRow->addWidget(new QLabel("Release"));
-        timingRow->addWidget(makeMsSpin(50, 2000, 25, 400, "duckingReleaseMs"));
-        timingRow->addStretch();
+        auto *row1 = new QHBoxLayout;
+        row1->setContentsMargins(0, 0, 0, 0);
+        row1->setSpacing(8);
+        row1->addWidget(new QLabel("Delay"));
+        row1->addWidget(makeMsSpin(0, 300, 5, 20, "duckingTriggerDelayMs"));
+        row1->addWidget(new QLabel("Attack"));
+        row1->addWidget(makeMsSpin(10, 1000, 10, 140, "duckingAttackMs"));
+        row1->addStretch();
+        auto *row2 = new QHBoxLayout;
+        row2->setContentsMargins(0, 0, 0, 0);
+        row2->setSpacing(8);
+        row2->addWidget(new QLabel("Hold"));
+        row2->addWidget(makeMsSpin(0, 2500, 25, 400, "duckingHoldMs"));
+        row2->addWidget(new QLabel("Release"));
+        row2->addWidget(makeMsSpin(100, 3000, 50, 900, "duckingReleaseMs"));
+        row2->addStretch();
+        timingGrid->addLayout(row1);
+        timingGrid->addLayout(row2);
         f->addRow("Envelope", timingWrap);
-        f->addRow("", hintLabel("Smoothly lowers this source when voice is detected on the trigger microphone (measured after Noise Suppression and Noise Gate)."));
+
+        auto *smoothCheck = new QCheckBox("Smooth S-curve (natural dB fade-down & calm fade-up)");
+        smoothCheck->setChecked(src.contains("duckingSmoothCurve") ? src["duckingSmoothCurve"].toBool(true) : true);
+        connect(smoothCheck, &QCheckBox::toggled, &dlg, [updateSrc](bool on) {
+            updateSrc([on](QJsonObject &s) { s["duckingSmoothCurve"] = on; });
+        });
+        f->addRow("", smoothCheck);
+        f->addRow("", hintLabel("Per-source override. You can also manage Auto-Ducking centrally for all sources (with checkmarks & live meters) in Settings → Audio."));
 
         connect(duckCheck, &QCheckBox::toggled, &dlg, [duckListItem, updateSrc](bool on) {
             if (duckListItem) {
@@ -3297,6 +3660,31 @@ void MainWindow::loadProperties()
         m_browserCss->setPlainText(src["browserCss"].toString("body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"));
         m_browserMuted->setChecked(src["browserMuted"].toBool(false));
     } else if (type == "AlertBox") {
+        const QString role = src["alertRole"].toString().trimmed().toLower();
+        if (m_propAlertRole) {
+            const int rIdx = m_propAlertRole->findData(role);
+            m_propAlertRole->setCurrentIndex(rIdx >= 0 ? rIdx : 2);
+        }
+        const bool showGift = (role != "follow");
+        const bool showFollow = (role != "gift");
+        if (m_propAlertGiftGroup) m_propAlertGiftGroup->setVisible(showGift);
+        if (m_propAlertFollowGroup) m_propAlertFollowGroup->setVisible(showFollow);
+        const QString fallbackImg = src["alertImagePath"].toString();
+        const QString fallbackSnd = src["alertSoundPath"].toString();
+        const double fallbackVol = src.value("alertVolume").toDouble(1.0);
+        const double fallbackMon = src.value("alertMonitorVolume").toDouble(1.0);
+        if (m_propAlertOnGift) m_propAlertOnGift->setChecked(src["alertOnGift"].toBool(showGift));
+        if (m_propAlertGiftImage) m_propAlertGiftImage->setText(src["alertGiftImagePath"].toString().isEmpty() ? (showGift ? fallbackImg : QString()) : src["alertGiftImagePath"].toString());
+        if (m_propAlertGiftSound) m_propAlertGiftSound->setText(src["alertGiftSoundPath"].toString().isEmpty() ? (showGift ? fallbackSnd : QString()) : src["alertGiftSoundPath"].toString());
+        if (m_propAlertGiftDuration) m_propAlertGiftDuration->setValue(std::clamp(src["alertGiftDurationSec"].toInt(src["alertDurationSec"].toInt(5)), 2, 15));
+        if (m_propAlertGiftVolume) m_propAlertGiftVolume->setValue(qRound(src.value("alertGiftVolume").toDouble(fallbackVol) * 100.0));
+        if (m_propAlertGiftMonitorVolume) m_propAlertGiftMonitorVolume->setValue(qRound(src.value("alertGiftMonitorVolume").toDouble(fallbackMon) * 100.0));
+        if (m_propAlertOnFollow) m_propAlertOnFollow->setChecked(src["alertOnFollow"].toBool(showFollow));
+        if (m_propAlertFollowImage) m_propAlertFollowImage->setText(src["alertFollowImagePath"].toString().isEmpty() ? (showFollow ? fallbackImg : QString()) : src["alertFollowImagePath"].toString());
+        if (m_propAlertFollowSound) m_propAlertFollowSound->setText(src["alertFollowSoundPath"].toString().isEmpty() ? (showFollow ? fallbackSnd : QString()) : src["alertFollowSoundPath"].toString());
+        if (m_propAlertFollowDuration) m_propAlertFollowDuration->setValue(std::clamp(src["alertFollowDurationSec"].toInt(src["alertDurationSec"].toInt(5)), 2, 15));
+        if (m_propAlertFollowVolume) m_propAlertFollowVolume->setValue(qRound(src.value("alertFollowVolume").toDouble(fallbackVol) * 100.0));
+        if (m_propAlertFollowMonitorVolume) m_propAlertFollowMonitorVolume->setValue(qRound(src.value("alertFollowMonitorVolume").toDouble(fallbackMon) * 100.0));
         loadAlertBoxDock();
     }
 
@@ -3370,12 +3758,15 @@ void MainWindow::rebuildMixer()
         if (sceneDevice && !sceneAudioV.contains(id)) continue;
         if (t == "AlertBox") {
             const auto [onV, onH] = sourceRouting(s);
-            const QString role = s["alertRole"].toString();
-            if (role != "follow")
+            const QString role = s["alertRole"].toString().trimmed().toLower();
+            const bool hasGiftCh = role != "follow" && (role == "gift" || s["alertOnGift"].toBool(true));
+            const bool hasFollowCh = role != "gift" && (role == "follow" || s["alertOnFollow"].toBool(true));
+            if (hasGiftCh)
                 audio << MixerEntry{s, id + ":gift", "alertGiftVolume", "alertGiftMuted", "Gift Sound"};
-            if (role != "gift")
+            if (hasFollowCh)
                 audio << MixerEntry{s, id + ":follow", "alertFollowVolume", "alertFollowMuted", "Follow Sound"};
             sig << id + s["name"].toString() + role
+                + (hasGiftCh ? "G" : "g") + (hasFollowCh ? "F" : "f")
                 + (s["muted"].toBool() || s["alertGiftMuted"].toBool() ? "mg" : "")
                 + (s["muted"].toBool() || s["alertFollowMuted"].toBool() ? "mf" : "")
                 + (onV ? "V" : "v") + (onH ? "H" : "h");
@@ -4264,44 +4655,94 @@ int MainWindow::addTtsFilterWords(const QString &rawWords)
     return added;
 }
 
-void MainWindow::triggerAlert(const QString &kind, const QString &user, const QString &detail)
+void MainWindow::stopSourceAlertIfIncompatible(const QString &sourceId)
 {
-    const int si = (kind == "follow") ? 1 : 0;
-    auto &slot = m_alertSlots[si];
-    if (slot.queue.size() < 32) slot.queue.enqueue({kind, user, detail});
-    if (slot.kind.isEmpty()) showNextAlert(si);
+    auto it = m_alertSlots.find(sourceId);
+    if (it == m_alertSlots.end()) return;
+    auto &slot = it.value();
+    const QJsonObject src = sourceById(sourceId);
+    if (!slot.kind.isEmpty() && !alertSourceAcceptsKind(src, slot.kind)) {
+        if (slot.timer) slot.timer->stop();
+        if (slot.movie) { slot.movie->stop(); delete slot.movie; slot.movie = nullptr; }
+        slot.kind.clear();
+        slot.user.clear();
+        slot.detail.clear();
+        ++slot.revision;
+        bool anyActive = false;
+        for (const auto &sl : m_alertSlots)
+            if (!sl.kind.isEmpty()) { anyActive = true; break; }
+        if (!anyActive && m_alertAnimTimer) m_alertAnimTimer->stop();
+        if (!src.isEmpty()) uploadRaster(src);
+        else EngineHost::instance().setSourcePixels(sourceId, 0, 0, 0, nullptr);
+    }
 }
 
-void MainWindow::showNextAlert(int slotIdx)
+void MainWindow::triggerAlertForSource(const QString &sourceId, const QString &kind, const QString &user, const QString &detail)
 {
-    if (slotIdx < 0 || slotIdx > 1) return;
-    auto &slot = m_alertSlots[slotIdx];
+    const QJsonObject src = sourceById(sourceId);
+    if (!alertSourceAcceptsKind(src, kind)) return;
+    auto &slot = m_alertSlots[sourceId];
+    if (!slot.timer) {
+        slot.timer = new QTimer(this);
+        slot.timer->setSingleShot(true);
+        connect(slot.timer, &QTimer::timeout, this, [this, sourceId] {
+            auto it = m_alertSlots.find(sourceId);
+            if (it == m_alertSlots.end()) return;
+            auto &sl = it.value();
+            if (sl.movie) { sl.movie->stop(); delete sl.movie; sl.movie = nullptr; }
+            sl.kind.clear();
+            sl.user.clear();
+            sl.detail.clear();
+            ++sl.revision;
+            bool anyActive = false;
+            for (const auto &other : m_alertSlots)
+                if (!other.kind.isEmpty()) { anyActive = true; break; }
+            if (!anyActive && m_alertAnimTimer) m_alertAnimTimer->stop();
+            const QJsonObject s = sourceById(sourceId);
+            if (!s.isEmpty()) uploadRaster(s);
+            else EngineHost::instance().setSourcePixels(sourceId, 0, 0, 0, nullptr);
+            if (!sl.queue.isEmpty()) QTimer::singleShot(200, this, [this, sourceId] { showNextAlert(sourceId); });
+        });
+    }
+    if (slot.queue.size() < 32) slot.queue.enqueue({kind, user, detail});
+    if (slot.kind.isEmpty()) showNextAlert(sourceId);
+}
+
+void MainWindow::triggerAlert(const QString &kind, const QString &user, const QString &detail)
+{
+    for (const auto &v : sources()) {
+        const auto s = v.toObject();
+        if (!alertSourceAcceptsKind(s, kind)) continue;
+        triggerAlertForSource(s["id"].toString(), kind, user, detail);
+    }
+}
+
+void MainWindow::showNextAlert(const QString &sourceId)
+{
+    auto it = m_alertSlots.find(sourceId);
+    if (it == m_alertSlots.end()) return;
+    auto &slot = it.value();
+    const QJsonObject s = sourceById(sourceId);
+    if (s.isEmpty() || s["type"].toString() != "AlertBox") {
+        slot.queue.clear();
+        return;
+    }
+
     while (!slot.queue.isEmpty()) {
         const auto ev = slot.queue.dequeue();
-        int maxDur = 0;
-        QString soundPath, imagePath, alertSourceId;
-        double volume = 1.0;
-        for (const auto &v : sources()) {
-            const auto s = v.toObject();
-            if (s["type"].toString() != "AlertBox") continue;
-            const QString role = s["alertRole"].toString();
-            if (!role.isEmpty() && role != ev.kind) continue;
-            if (ev.kind == "gift" && !s["alertOnGift"].toBool(true)) continue;
-            if (ev.kind == "follow" && !s["alertOnFollow"].toBool(true)) continue;
-            maxDur = std::max(maxDur, std::clamp(s["alertDurationSec"].toInt(5), 2, 15));
-            const double fallbackVol = s.value("alertVolume").toDouble(1.0);
-            volume = s.value(ev.kind == "gift" ? "alertGiftVolume" : "alertFollowVolume").toDouble(fallbackVol);
-            if (alertSourceId.isEmpty()) alertSourceId = s["id"].toString() + (ev.kind == "gift" ? ":gift" : ":follow");
-            if (soundPath.isEmpty()) {
-                soundPath = s[ev.kind == "gift" ? "alertGiftSoundPath" : "alertFollowSoundPath"].toString();
-                if (soundPath.isEmpty()) soundPath = s["alertSoundPath"].toString();
-            }
-            if (imagePath.isEmpty()) {
-                imagePath = s[ev.kind == "gift" ? "alertGiftImagePath" : "alertFollowImagePath"].toString();
-                if (imagePath.isEmpty()) imagePath = s["alertImagePath"].toString();
-            }
-        }
-        if (maxDur <= 0) continue;
+        if (!alertSourceAcceptsKind(s, ev.kind)) continue;
+
+        const bool isGift = (ev.kind == "gift");
+        const int durSec = std::clamp(
+            s[isGift ? "alertGiftDurationSec" : "alertFollowDurationSec"].toInt(s["alertDurationSec"].toInt(5)),
+            2, 15);
+        const double fallbackVol = s.value("alertVolume").toDouble(1.0);
+        const double volume = s.value(isGift ? "alertGiftVolume" : "alertFollowVolume").toDouble(fallbackVol);
+        const QString alertChannelId = sourceId + (isGift ? ":gift" : ":follow");
+        QString soundPath = s[isGift ? "alertGiftSoundPath" : "alertFollowSoundPath"].toString().trimmed();
+        if (soundPath.isEmpty()) soundPath = s["alertSoundPath"].toString().trimmed();
+        QString imagePath = s[isGift ? "alertGiftImagePath" : "alertFollowImagePath"].toString().trimmed();
+        if (imagePath.isEmpty()) imagePath = s["alertImagePath"].toString().trimmed();
 
         if (slot.movie) { slot.movie->stop(); delete slot.movie; slot.movie = nullptr; }
         slot.cachedImg = QImage();
@@ -4337,9 +4778,10 @@ void MainWindow::showNextAlert(int slotIdx)
         if (!imagePath.isEmpty() && imagePath.endsWith(".gif", Qt::CaseInsensitive) && QFileInfo::exists(imagePath)) {
             slot.movie = new QMovie(imagePath, QByteArray(), this);
             if (slot.movie->isValid()) {
-                connect(slot.movie, &QMovie::frameChanged, this, [this, slotIdx, scaleAlertImg] {
-                    auto &sl = m_alertSlots[slotIdx];
-                    if (sl.movie) sl.cachedImg = scaleAlertImg(sl.movie->currentImage());
+                connect(slot.movie, &QMovie::frameChanged, this, [this, sourceId, scaleAlertImg] {
+                    auto sit = m_alertSlots.find(sourceId);
+                    if (sit != m_alertSlots.end() && sit.value().movie)
+                        sit.value().cachedImg = scaleAlertImg(sit.value().movie->currentImage());
                 });
                 slot.movie->start();
                 slot.cachedImg = scaleAlertImg(slot.movie->currentImage());
@@ -4352,7 +4794,7 @@ void MainWindow::showNextAlert(int slotIdx)
         }
 
         // Pre-rasterize outlined bold text ONCE per alert (instead of every frame) so animations run at full 60+ FPS!
-        const QColor accent = ev.kind == "gift" ? QColor(254, 44, 85) : QColor(37, 244, 238);
+        const QColor accent = isGift ? QColor(254, 44, 85) : QColor(37, 244, 238);
         const int refW = slot.cachedImg.isNull() ? 500 : std::clamp(slot.cachedImg.width(), 340, 560);
         slot.scaleRef = refW / 500.0;
         slot.pad = std::max(26, int(30 * slot.scaleRef));
@@ -4400,11 +4842,11 @@ void MainWindow::showNextAlert(int slotIdx)
         slot.user = ev.user;
         slot.detail = ev.detail;
         slot.startMs = QDateTime::currentMSecsSinceEpoch();
-        slot.durMs = maxDur * 1000;
+        slot.durMs = durSec * 1000;
         ++slot.revision;
-        updateAlertOverlays();
+        uploadRaster(s);
         if (!soundPath.isEmpty())
-            EngineHost::instance().call("playAlertSound", {{"sourceId", alertSourceId}, {"path", soundPath}, {"volume", volume}});
+            EngineHost::instance().call("playAlertSound", {{"sourceId", alertChannelId}, {"path", soundPath}, {"volume", volume}});
         const int targetFps = std::clamp(m_s["fps"].toInt(60), 15, 120);
         m_alertAnimTimer->setInterval(std::max(8, int(std::lround(1000.0 / targetFps))));
         if (!m_alertAnimTimer->isActive()) m_alertAnimTimer->start();
@@ -4593,10 +5035,11 @@ void MainWindow::uploadRaster(const QJsonObject &src)
                        QString::number(src["nowPlayingTextColorArgb"].toDouble()));
     } else if (type == "AlertBox") {
         if (m_liveChat) m_liveChat->ensureStarted();
-        const QString role = src["alertRole"].toString();
-        const int si = (role == "follow") ? 1 : (role == "gift" ? 0 : (!m_alertSlots[0].kind.isEmpty() ? 0 : 1));
-        const auto &slot = m_alertSlots[si];
-        key = QString("alert|%1|%2|%3|%4").arg(si).arg(slot.revision).arg(src["alertImagePath"].toString()).arg(slot.kind);
+        const auto slotIt = m_alertSlots.constFind(id);
+        const quint64 rev = slotIt != m_alertSlots.constEnd() ? slotIt->revision : 0;
+        const QString kind = slotIt != m_alertSlots.constEnd() ? slotIt->kind : QString();
+        const bool ok = !kind.isEmpty() && alertSourceAcceptsKind(src, kind);
+        key = QString("alert|%1|%2|%3|%4").arg(id).arg(rev).arg(ok ? 1 : 0).arg(kind);
     } else {
         key = rasterKey(src);
     }
@@ -4611,13 +5054,9 @@ void MainWindow::uploadRaster(const QJsonObject &src)
         } else if (type == "NowPlaying") {
             img = rasterizeNowPlaying(src, m_npState, m_npArt);
         } else if (type == "AlertBox") {
-            const QString role = src["alertRole"].toString();
-            const int si = (role == "follow") ? 1 : (role == "gift" ? 0 : (!m_alertSlots[0].kind.isEmpty() ? 0 : 1));
-            auto &slot = m_alertSlots[si];
-            const bool roleMatch = role.isEmpty() || role == slot.kind;
-            const bool enabledMatch = (slot.kind == "gift" && src["alertOnGift"].toBool(true))
-                                   || (slot.kind == "follow" && src["alertOnFollow"].toBool(true));
-            if (!slot.kind.isEmpty() && !slot.canvas.isNull() && roleMatch && enabledMatch) {
+            auto slotIt = m_alertSlots.find(id);
+            if (slotIt != m_alertSlots.end() && !slotIt->kind.isEmpty() && !slotIt->canvas.isNull() && alertSourceAcceptsKind(src, slotIt->kind)) {
+                auto &slot = slotIt.value();
                 const int aw = slot.canvas.width();
                 const qreal sc = slot.scaleRef;
 
@@ -5194,11 +5633,24 @@ void MainWindow::pasteItem()
     pushUndo();
     QJsonObject src = m_clipboardSource;
     const QString origId = src["id"].toString();
-    // If the source no longer exists in definitions (e.g. deleted), recreate it with a new ID
+    // AlertBox copies must always clone into an independent SourceDef so their settings, checkboxes, GIFs, and tests stay separate!
     QString sourceId = origId;
-    if (sourceById(origId).isEmpty()) {
+    if (sourceById(origId).isEmpty() || src["type"].toString() == "AlertBox") {
         src["id"] = newId();
         sourceId = src["id"].toString();
+        if (src["type"].toString() == "AlertBox") {
+            const QString base = src["name"].toString().isEmpty() ? QStringLiteral("TikTok Alert") : src["name"].toString();
+            QString candidate = base + " (Copy)";
+            int n = 2;
+            auto nameTaken = [this](const QString &nm) {
+                for (const auto &v : sources())
+                    if (v.toObject()["name"].toString() == nm) return true;
+                return false;
+            };
+            while (nameTaken(candidate)) candidate = QStringLiteral("%1 (%2)").arg(base).arg(n++);
+            src["name"] = candidate;
+            // Clear fixed role lock on duplicated box only if needed so user can freely customize Gift/Follow checkboxes
+        }
         QJsonArray arr = sources();
         arr.append(src);
         m_s["sources"] = arr;

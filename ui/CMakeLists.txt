@@ -20,6 +20,7 @@ add_executable(TikStream WIN32
     src/AddSourceDialog.cpp src/AddSourceDialog.h
     src/Hotkeys.cpp         src/Hotkeys.h
     src/SoundboardWidget.cpp src/SoundboardWidget.h
+    src/TipplyWidget.cpp    src/TipplyWidget.h
     src/PostStreamSummaryDialog.cpp src/PostStreamSummaryDialog.h
     src/SourceTypes.h
     res/resources.qrc

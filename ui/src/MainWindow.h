@@ -13,6 +13,7 @@ class ColorButton;
 class Hotkeys;
 class LiveChat;
 class SoundboardWidget;
+class TipplyWidget;
 class QListWidget;
 class QStackedWidget;
 class QComboBox;
@@ -72,6 +73,7 @@ private:
     QWidget *pageMedia();
     QWidget *pageBrowser();
     QWidget *pageAlertBox();
+    QWidget *pageAlertBoxProperties();
     QWidget *pageChatOverlay();
     QWidget *pageGoalBar();
     QWidget *pageNowPlaying();
@@ -81,7 +83,10 @@ private:
     void openBrowserInteractDialog(const QString &sourceId);
     void toggleSelectedItemLock();
     void triggerAlert(const QString &kind, const QString &user, const QString &detail);
-    void showNextAlert(int slotIdx);
+    void triggerAlertForSource(const QString &sourceId, const QString &kind, const QString &user, const QString &detail);
+    void showNextAlert(const QString &sourceId);
+    void stopSourceAlertIfIncompatible(const QString &sourceId);
+    bool alertSourceAcceptsKind(const QJsonObject &src, const QString &kind) const;
     void updateAlertOverlays();
 
     // ---------- model ----------
@@ -226,7 +231,7 @@ private:
         qreal scaleRef = 1.0;
         QTimer *timer = nullptr;
     };
-    AlertSlot m_alertSlots[2]; // 0 = gift, 1 = follow (fully independent & concurrent)
+    QHash<QString, AlertSlot> m_alertSlots; // keyed by AlertBox sourceId — fully independent per source!
     QSystemTrayIcon *m_tray = nullptr;
     QList<double> m_histFps, m_histRenderMs, m_histKbps;
     QPointer<QWidget> m_statsGraphWidget;
@@ -265,9 +270,18 @@ private:
     QLineEdit *m_imagePath = nullptr, *m_mediaPath = nullptr, *m_browserUrl = nullptr;
     QLineEdit *m_alertGiftImage = nullptr, *m_alertGiftSound = nullptr, *m_alertFollowImage = nullptr, *m_alertFollowSound = nullptr;
     QCheckBox *m_mediaLoop = nullptr, *m_browserMuted = nullptr, *m_alertOnGift = nullptr, *m_alertOnFollow = nullptr;
-    QSpinBox *m_browserWidth = nullptr, *m_browserHeight = nullptr, *m_browserFps = nullptr, *m_alertDuration = nullptr,
+    QSpinBox *m_browserWidth = nullptr, *m_browserHeight = nullptr, *m_browserFps = nullptr,
+             *m_alertGiftDuration = nullptr, *m_alertFollowDuration = nullptr,
              *m_alertGiftVolume = nullptr, *m_alertFollowVolume = nullptr,
              *m_alertGiftMonitorVolume = nullptr, *m_alertFollowMonitorVolume = nullptr;
+    // Per-source AlertBox properties page (edits currently selected AlertBox source independently)
+    QComboBox *m_propAlertRole = nullptr;
+    QWidget *m_propAlertGiftGroup = nullptr, *m_propAlertFollowGroup = nullptr;
+    QCheckBox *m_propAlertOnGift = nullptr, *m_propAlertOnFollow = nullptr;
+    QLineEdit *m_propAlertGiftImage = nullptr, *m_propAlertGiftSound = nullptr, *m_propAlertFollowImage = nullptr, *m_propAlertFollowSound = nullptr;
+    QSpinBox *m_propAlertGiftDuration = nullptr, *m_propAlertFollowDuration = nullptr,
+             *m_propAlertGiftVolume = nullptr, *m_propAlertFollowVolume = nullptr,
+             *m_propAlertGiftMonitorVolume = nullptr, *m_propAlertFollowMonitorVolume = nullptr;
     QPlainTextEdit *m_text = nullptr, *m_browserCss = nullptr;
     QFontComboBox *m_font = nullptr;
     QSpinBox *m_fontSize = nullptr, *m_outlineW = nullptr;
@@ -293,9 +307,11 @@ private:
     QJsonObject m_npState;
     QImage m_npArt;
 
-    // Soundboard & TTS runtime
+    // Soundboard, Tipply & TTS runtime
     QDockWidget *m_soundboardDock = nullptr;
     SoundboardWidget *m_soundboard = nullptr;
+    QDockWidget *m_tipplyDock = nullptr;
+    TipplyWidget *m_tipply = nullptr;
     qint64 m_lastChatTtsMs = 0;
     QString m_lastChatTtsText;
 

@@ -17,6 +17,7 @@ public sealed class AudioEngine : IDisposable
     public const int Channels = 2;
     public const string TtsChannelId = "__tts__";
     public const string SoundboardChannelId = "__soundboard__";
+    private const string GlobalDuckTriggerToken = "__global__";
     public static readonly WaveFormat MixFormat = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, Channels);
 
     private readonly MixingSampleProvider _mixer = new(MixFormat) { ReadFully = true };
@@ -28,6 +29,10 @@ public sealed class AudioEngine : IDisposable
     private float[] _monitorMix = new float[2048];
     private float[] _monitorTmp = new float[2048];
     private byte[] _monitorBytes = new byte[2048 * 4];
+    private AppSettings? _lastSettings;
+    private SidechainMonitor? _sidechainMonitor;
+    private string _globalDuckMatchedSourceId = "";
+    private volatile float _lastGlobalMicLevel;
 
     /// <summary>Peak levels (0..1) per source — used for mixer meters (reflects actual stream output gain, or monitor gain in MonitorOnly mode).</summary>
     public IReadOnlyDictionary<string, float> Levels
@@ -43,6 +48,7 @@ public sealed class AudioEngine : IDisposable
             lock (_lock)
             {
                 if (_inputs.Values.Any(i => i.Stopped)) return true;
+                if (_sidechainMonitor?.Stopped == true) return true;
                 var now = DateTime.UtcNow;
                 return _failed.Values.Any(f => now >= f.Retry);
             }
@@ -86,6 +92,7 @@ public sealed class AudioEngine : IDisposable
         var audibleH = settings.ActiveScene?.Items.Where(i => i.EffectiveDualVisible).Select(i => i.SourceId).ToHashSet();
         lock (_lock)
         {
+            _lastSettings = settings;
             var wanted = settings.Sources.Where(d => !d.IsVisual).ToDictionary(d => d.Id);
             foreach (var id in _inputs.Where(kv => kv.Value.IsDevice && !wanted.ContainsKey(kv.Key)).Select(kv => kv.Key).ToList())
             {
@@ -129,7 +136,7 @@ public sealed class AudioEngine : IDisposable
                     inp.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
                         d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
                         d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
-                    inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
+                    ApplyResolvedDuckingLocked(inp, d.Id, d, settings);
                 }
             }
             foreach (var d in settings.Sources.Where(x => x.Type == SourceType.Browser))
@@ -144,7 +151,7 @@ public sealed class AudioEngine : IDisposable
                     inp.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
                         d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
                         d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
-                    inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
+                    ApplyResolvedDuckingLocked(inp, d.Id, d, settings);
                 }
             }
             foreach (var d in settings.Sources.Where(x => x.Type == SourceType.Media))
@@ -154,7 +161,7 @@ public sealed class AudioEngine : IDisposable
                     bool onV = !d.Muted && (audibleV?.Contains(d.Id) == true);
                     bool onH = !d.Muted && (audibleH?.Contains(d.Id) == true);
                     inp.SetRouting(onV, onH);
-                    inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
+                    ApplyResolvedDuckingLocked(inp, d.Id, d, settings);
                 }
             }
             var alertChannelIds = new HashSet<string>();
@@ -180,12 +187,12 @@ public sealed class AudioEngine : IDisposable
                     inp.SetFilters(d.SyncOffsetMs, d.NoiseSuppressEnabled, d.NoiseSuppressMethod, d.NoiseSuppressLevelDb,
                         d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
                         d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio, d.LimiterEnabled, d.LimiterCeilingDb);
-                    inp.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb, d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
+                    ApplyResolvedDuckingLocked(inp, chId, d, settings);
                 }
                 string role = (d.AlertRole ?? "").Trim().ToLowerInvariant();
-                if (role != "follow")
+                if (role != "follow" && (role == "gift" || d.AlertOnGift))
                     syncAlertChannel(d.Id + ":gift", d.Name + " · Gift", d.AlertGiftVolume ?? d.AlertVolume, d.AlertGiftMonitorVolume ?? d.AlertMonitorVolume, d.AlertGiftMuted);
-                if (role != "gift")
+                if (role != "gift" && (role == "follow" || d.AlertOnFollow))
                     syncAlertChannel(d.Id + ":follow", d.Name + " · Follow", d.AlertFollowVolume ?? d.AlertVolume, d.AlertFollowMonitorVolume ?? d.AlertMonitorVolume, d.AlertFollowMuted);
             }
             foreach (var id in _inputs.Where(kv => kv.Value.IsAlert && !alertChannelIds.Contains(kv.Key)).Select(kv => kv.Key).ToList())
@@ -207,6 +214,7 @@ public sealed class AudioEngine : IDisposable
             ttsInp.SetSplitGains((ttsOnV || ttsOnH) ? VolumeToGain(settings.TtsVolume) : 0f, ttsActive ? VolumeToGain(settings.TtsMonitorVolume) : 0f);
             ttsInp.SetRouting(ttsOnV, ttsOnH);
             ttsInp.SetMonitorMode(string.IsNullOrEmpty(settings.TtsMonitorMode) ? "MonitorAndOutput" : settings.TtsMonitorMode);
+            ApplyResolvedDuckingLocked(ttsInp, TtsChannelId, null, settings);
 
             // Dedicated native Soundboard channel ("__soundboard__")
             if (!_inputs.TryGetValue(SoundboardChannelId, out var sbInp))
@@ -219,6 +227,136 @@ public sealed class AudioEngine : IDisposable
             sbInp.SetVolume((sbOnV || sbOnH) ? VolumeToGain(settings.SoundboardVolume) : 0f);
             sbInp.SetRouting(sbOnV, sbOnH);
             sbInp.SetMonitorMode(string.IsNullOrEmpty(settings.SoundboardMonitorMode) ? "MonitorAndOutput" : settings.SoundboardMonitorMode);
+            ApplyResolvedDuckingLocked(sbInp, SoundboardChannelId, null, settings);
+
+            SyncGlobalDuckingSidechainLocked(settings);
+        }
+    }
+
+    private static bool IsDefaultGlobalDuckTarget(string channelId, SourceDef? src)
+    {
+        if (src == null) return false;
+        return src.Type is SourceType.AudioApplication or SourceType.AudioOutput or SourceType.Media or SourceType.Browser;
+    }
+
+    private static bool IsGloballyDucked(string channelId, SourceDef? src, AppSettings settings)
+    {
+        if (!settings.GlobalDuckingEnabled) return false;
+        if (src != null && src.Type == SourceType.AudioInput) return false;
+        if (settings.GlobalDuckingTargetsConfigured)
+        {
+            if (settings.GlobalDuckingTargetIds.Contains(channelId)) return true;
+            if (src != null && settings.GlobalDuckingTargetIds.Contains(src.Id)) return true;
+            return false;
+        }
+        return IsDefaultGlobalDuckTarget(channelId, src);
+    }
+
+    private void ApplyResolvedDuckingLocked(Input inp, string channelId, SourceDef? src, AppSettings settings)
+    {
+        if (src != null && src.Type == SourceType.AudioInput)
+        {
+            inp.SetDucking(false, "", 0f, -34f, 6f, 3f, 20, 140, 900, 400, true);
+            return;
+        }
+        if (src != null && src.DuckingEnabled)
+        {
+            inp.SetDucking(true, src.DuckingSourceId, src.DuckingAmountDb, src.DuckingThresholdDb,
+                src.DuckingKneeDb, src.DuckingHysteresisDb, src.DuckingTriggerDelayMs,
+                src.DuckingAttackMs, src.DuckingReleaseMs, src.DuckingHoldMs, src.DuckingSmoothCurve);
+            return;
+        }
+        if (IsGloballyDucked(channelId, src, settings))
+        {
+            inp.SetDucking(true, GlobalDuckTriggerToken, settings.GlobalDuckingAmountDb, settings.GlobalDuckingThresholdDb,
+                settings.GlobalDuckingKneeDb, settings.GlobalDuckingHysteresisDb, settings.GlobalDuckingTriggerDelayMs,
+                settings.GlobalDuckingAttackMs, settings.GlobalDuckingReleaseMs, settings.GlobalDuckingHoldMs, settings.GlobalDuckingSmoothCurve);
+            return;
+        }
+        inp.SetDucking(false, "", 0f, -34f, 6f, 3f, 20, 140, 900, 400, true);
+    }
+
+    private void SyncGlobalDuckingSidechainLocked(AppSettings settings)
+    {
+        string rawId = (settings.GlobalDuckingInputDeviceId ?? "").Trim();
+        _globalDuckMatchedSourceId = "";
+
+        if (!settings.GlobalDuckingEnabled)
+        {
+            _sidechainMonitor?.Dispose();
+            _sidechainMonitor = null;
+            return;
+        }
+
+        string? needDeviceId = null;
+        if (rawId.StartsWith("src:", StringComparison.Ordinal))
+        {
+            _globalDuckMatchedSourceId = rawId[4..];
+        }
+        else if (!string.IsNullOrEmpty(rawId))
+        {
+            string defaultCap = DefaultDeviceId(DataFlow.Capture);
+            foreach (var src in settings.Sources)
+            {
+                if (src.Type != SourceType.AudioInput) continue;
+                string effDev = string.IsNullOrEmpty(src.DeviceId) ? defaultCap : src.DeviceId;
+                if (string.Equals(effDev, rawId, StringComparison.OrdinalIgnoreCase) && _inputs.ContainsKey(src.Id))
+                {
+                    _globalDuckMatchedSourceId = src.Id;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(_globalDuckMatchedSourceId))
+                needDeviceId = rawId;
+        }
+        else
+        {
+            bool hasAudioInput = _inputs.Values.Any(i => i.IsAudioInput);
+            if (!hasAudioInput)
+                needDeviceId = DefaultDeviceId(DataFlow.Capture);
+        }
+
+        if (string.IsNullOrEmpty(needDeviceId))
+        {
+            _sidechainMonitor?.Dispose();
+            _sidechainMonitor = null;
+            return;
+        }
+
+        if (_sidechainMonitor != null && (!string.Equals(_sidechainMonitor.DeviceId, needDeviceId, StringComparison.OrdinalIgnoreCase) || _sidechainMonitor.Stopped))
+        {
+            _sidechainMonitor.Dispose();
+            _sidechainMonitor = null;
+        }
+        if (_sidechainMonitor == null)
+        {
+            try { _sidechainMonitor = new SidechainMonitor(needDeviceId); }
+            catch (Exception ex) { Log.Warn("Auto-Ducking sidechain mic: " + ex.Message); }
+        }
+    }
+
+    public object GetDuckingStatus()
+    {
+        lock (_lock)
+        {
+            float micLin = _lastGlobalMicLevel;
+            float micDb = micLin > 1e-6f ? MathF.Max(-90f, 20f * MathF.Log10(micLin)) : -90f;
+            float minRedDb = 0f;
+            var perSource = new Dictionary<string, float>();
+            foreach (var (id, inp) in _inputs)
+            {
+                if (!inp.DuckingEnabled) continue;
+                float r = inp.CurrentDuckReductionDb;
+                if (r < -0.05f) perSource[id] = r;
+                if (r < minRedDb) minRedDb = r;
+            }
+            return new
+            {
+                micLevelDb = MathF.Round(micDb, 1),
+                reductionDb = MathF.Round(minRedDb, 1),
+                active = minRedDb < -0.25f,
+                perSource,
+            };
         }
     }
 
@@ -269,8 +407,12 @@ public sealed class AudioEngine : IDisposable
                     d.NoiseGateEnabled, d.NoiseGateThresholdDb, d.GainEnabled, d.GainDb,
                     d.CompressorEnabled, d.CompressorThresholdDb, d.CompressorRatio,
                     d.LimiterEnabled, d.LimiterCeilingDb);
-                i.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb,
-                    d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs);
+                if (_lastSettings != null)
+                    ApplyResolvedDuckingLocked(i, id, d, _lastSettings);
+                else
+                    i.SetDucking(d.DuckingEnabled, d.DuckingSourceId, d.DuckingAmountDb, d.DuckingThresholdDb,
+                        d.DuckingKneeDb, d.DuckingHysteresisDb, d.DuckingTriggerDelayMs,
+                        d.DuckingAttackMs, d.DuckingReleaseMs, d.DuckingHoldMs, d.DuckingSmoothCurve);
             }
     }
 
@@ -295,11 +437,36 @@ public sealed class AudioEngine : IDisposable
             foreach (var i in _inputs.Values) i.TrimLatency();
             // Update sidechain trigger levels for any ducking-enabled inputs (zero heap allocations).
             float autoMicLevel = -1f;
+            float globalTrigLevel = 0f;
+            if (!string.IsNullOrEmpty(_globalDuckMatchedSourceId) && _inputs.TryGetValue(_globalDuckMatchedSourceId, out var gSrc))
+            {
+                globalTrigLevel = gSrc.SidechainLevel;
+            }
+            else if (_sidechainMonitor != null)
+            {
+                globalTrigLevel = _sidechainMonitor.Level;
+            }
+            else
+            {
+                autoMicLevel = 0f;
+                foreach (var m in _inputs.Values)
+                {
+                    if (m.IsAudioInput && m.SidechainLevel > autoMicLevel)
+                        autoMicLevel = m.SidechainLevel;
+                }
+                globalTrigLevel = autoMicLevel;
+            }
+            _lastGlobalMicLevel = globalTrigLevel;
+
             foreach (var inp in _inputs.Values)
             {
                 if (!inp.DuckingEnabled) continue;
                 float trigLevel = 0f;
-                if (!string.IsNullOrEmpty(inp.DuckingSourceId))
+                if (inp.DuckingSourceId == GlobalDuckTriggerToken)
+                {
+                    trigLevel = globalTrigLevel;
+                }
+                else if (!string.IsNullOrEmpty(inp.DuckingSourceId))
                 {
                     if (_inputs.TryGetValue(inp.DuckingSourceId, out var trig) && !ReferenceEquals(trig, inp))
                         trigLevel = trig.SidechainLevel;
@@ -657,6 +824,8 @@ public sealed class AudioEngine : IDisposable
     {
         lock (_lock)
         {
+            _sidechainMonitor?.Dispose();
+            _sidechainMonitor = null;
             StopMonitorLocked();
             foreach (var i in _inputs.Values) i.Dispose(_mixer);
             _inputs.Clear();
@@ -707,7 +876,8 @@ public sealed class AudioEngine : IDisposable
         public bool RouteHorizontal { get; private set; } = true;
         public bool DuckingEnabled { get; private set; }
         public string DuckingSourceId { get; private set; } = "";
-        public float SidechainLevel => _volume.Volume > 0f ? _dynamics.PostGatePeak : 0f;
+        public float SidechainLevel => _volume.Volume > 0f ? _dynamics.PostGateRms : 0f;
+        public float CurrentDuckReductionDb => _ducking.CurrentReductionDb;
         public volatile bool Stopped;
         public float Peak;
         public float BlockPeak => _tap.LastPeak;
@@ -814,11 +984,11 @@ public sealed class AudioEngine : IDisposable
             _limiter.Configure(limOn, limDb);
         }
 
-        public void SetDucking(bool enabled, string? sourceId, float amountDb, float thresholdDb, int attackMs, int releaseMs, int holdMs)
+        public void SetDucking(bool enabled, string? sourceId, float amountDb, float thresholdDb, float kneeDb, float hysteresisDb, int triggerDelayMs, int attackMs, int releaseMs, int holdMs, bool smoothCurve)
         {
             DuckingEnabled = enabled;
             DuckingSourceId = sourceId ?? "";
-            _ducking.Configure(enabled, amountDb, thresholdDb, attackMs, releaseMs, holdMs);
+            _ducking.Configure(enabled, amountDb, thresholdDb, kneeDb, hysteresisDb, triggerDelayMs, attackMs, releaseMs, holdMs, smoothCurve);
         }
 
         public void SetDuckingTriggerLevel(float level) => _ducking.SetTriggerLevel(level);
@@ -873,6 +1043,7 @@ public sealed class AudioEngine : IDisposable
         private static readonly float CompReleaseCoeff = MathF.Exp(-1f / (SampleRate * 0.100f));
 
         public float PostGatePeak;
+        public float PostGateRms;
         public WaveFormat WaveFormat => source.WaveFormat;
 
         public void Configure(bool gateOn, float gateDb, bool gainOn, float gainDb, bool compOn, float compDb, float compRatio)
@@ -894,6 +1065,7 @@ public sealed class AudioEngine : IDisposable
             bool gateOn = _gateOn, gainOn = _gainOn, compOn = _compOn;
             float gainLin = gainOn ? _gainLin : 1f;
             float peak = 0f;
+            float sumSq = 0f;
             if (!gateOn && !compOn)
             {
                 if (gainOn && MathF.Abs(gainLin - 1f) > 0.0001f)
@@ -904,19 +1076,24 @@ public sealed class AudioEngine : IDisposable
                         buffer[offset + i] = v;
                         float a = MathF.Abs(v);
                         if (a > peak) peak = a;
+                        sumSq += v * v;
                     }
                 }
                 else
                 {
                     for (int i = 0; i < read; i++)
                     {
-                        float a = MathF.Abs(buffer[offset + i]);
+                        float v = buffer[offset + i];
+                        float a = MathF.Abs(v);
                         if (a > peak) peak = a;
+                        sumSq += v * v;
                     }
                 }
                 PostGatePeak = peak;
+                PostGateRms = read > 0 ? MathF.Sqrt(sumSq / read) : 0f;
                 return read;
             }
+            int frames = 0;
             for (int i = 0; i + 1 < read; i += 2)
             {
                 float l = buffer[offset + i], r = buffer[offset + i + 1];
@@ -936,6 +1113,9 @@ public sealed class AudioEngine : IDisposable
 
                 float postGate = level * gain;
                 if (postGate > peak) peak = postGate;
+                float pl = l * gain, pr = r * gain;
+                sumSq += 0.5f * (pl * pl + pr * pr);
+                frames++;
 
                 if (compOn)
                 {
@@ -956,39 +1136,66 @@ public sealed class AudioEngine : IDisposable
                 buffer[offset + i + 1] = r * gain;
             }
             PostGatePeak = peak;
+            PostGateRms = frames > 0 ? MathF.Sqrt(sumSq / frames) : 0f;
             return read;
         }
     }
 
-    /// <summary>Sidechain auto-ducking with per-sample exponential attack/hold/release envelope and 3 dB hysteresis, zero allocations.</summary>
+    /// <summary>
+    /// Broadcast-grade sidechain auto-ducking in the perceptual dB domain with:
+    /// - Smooth RMS detector follower (prevents consonant/breath flutter)
+    /// - Trigger onset delay / debounce (ignores brief keyboard/mouse clicks)
+    /// - Soft-knee proportional attenuation (smooth partial ducking around threshold)
+    /// - Configurable hysteresis and pause hold time (calm between words)
+    /// - Dual-stage C1 S-curve dB envelope (natural, smooth fade-down and calm fade-up)
+    /// Zero heap allocations in Read().
+    /// </summary>
     private sealed class DuckingProvider(ISampleProvider source) : ISampleProvider
     {
+        private const int ControlBlock = 16; // 0.33 ms control rate @ 48 kHz (zipper-free with linear gain interpolation)
+        private const float ControlRate = SampleRate / (float)ControlBlock;
+        private static readonly float DetAttackCoeff = MathF.Exp(-1f / (ControlRate * 0.014f));
+        private static readonly float DetReleaseCoeff = MathF.Exp(-1f / (ControlRate * 0.045f));
+
         private volatile bool _enabled;
-        private float _duckGainLin = 0.25118864f; // -12 dB
-        private float _openThreshLin = 0.025118864f; // -32 dB
-        private float _closeThreshLin = 0.017782794f; // -35 dB
-        private float _attackCoeff = MathF.Exp(-1f / (SampleRate * 0.030f));
-        private float _releaseCoeff = MathF.Exp(-1f / (SampleRate * 0.400f));
-        private int _holdSamples = SampleRate * 150 / 1000;
-        private float _triggerLevel;
-        private float _gain = 1f;
+        private volatile bool _smoothCurve = true;
+        private float _amountDb = -10f;
+        private float _thresholdDb = -34f;
+        private float _kneeDb = 6f;
+        private float _hysteresisDb = 3f;
+        private float _attackCoeff = MathF.Exp(-1f / (ControlRate * 0.090f));
+        private float _releaseCoeff = MathF.Exp(-1f / (ControlRate * 0.580f));
+        private int _triggerDelayBlocks = (int)(ControlRate * 0.020f);
+        private int _holdBlocks = (int)(ControlRate * 0.400f);
+
+        private volatile float _triggerLevel;
+        private float _detDb = -90f;
+        private float _stage1Db;
+        private float _envDb;
+        private float _heldTargetDb;
+        private float _lastGain = 1f;
+        private int _delayAcc;
         private int _holdLeft;
         private bool _active;
 
+        public float CurrentReductionDb => _envDb;
         public WaveFormat WaveFormat => source.WaveFormat;
 
-        public void Configure(bool enabled, float amountDb, float thresholdDb, int attackMs, int releaseMs, int holdMs)
+        public void Configure(bool enabled, float amountDb, float thresholdDb, float kneeDb, float hysteresisDb, int triggerDelayMs, int attackMs, int releaseMs, int holdMs, bool smoothCurve)
         {
             _enabled = enabled;
-            _duckGainLin = MathF.Pow(10f, Math.Clamp(amountDb, -30f, 0f) / 20f);
-            float tDb = Math.Clamp(thresholdDb, -60f, 0f);
-            _openThreshLin = MathF.Pow(10f, tDb / 20f);
-            _closeThreshLin = MathF.Pow(10f, (tDb - 3f) / 20f);
-            float aSec = Math.Clamp(attackMs, 5, 500) * 0.001f;
-            float rSec = Math.Clamp(releaseMs, 50, 2000) * 0.001f;
-            _attackCoeff = MathF.Exp(-1f / (SampleRate * aSec));
-            _releaseCoeff = MathF.Exp(-1f / (SampleRate * rSec));
-            _holdSamples = SampleRate * Math.Clamp(holdMs, 0, 1000) / 1000;
+            _smoothCurve = smoothCurve;
+            _amountDb = Math.Clamp(amountDb, -36f, 0f);
+            _thresholdDb = Math.Clamp(thresholdDb, -60f, 0f);
+            _kneeDb = Math.Clamp(kneeDb, 0f, 18f);
+            _hysteresisDb = Math.Clamp(hysteresisDb, 0f, 10f);
+            float stageScale = smoothCurve ? 1.55f : 1.0f;
+            float aSec = Math.Clamp(attackMs, 5, 1000) * 0.001f / stageScale;
+            float rSec = Math.Clamp(releaseMs, 50, 3000) * 0.001f / stageScale;
+            _attackCoeff = MathF.Exp(-1f / MathF.Max(1f, ControlRate * aSec));
+            _releaseCoeff = MathF.Exp(-1f / MathF.Max(1f, ControlRate * rSec));
+            _triggerDelayBlocks = (int)MathF.Round(ControlRate * Math.Clamp(triggerDelayMs, 0, 300) * 0.001f);
+            _holdBlocks = (int)MathF.Round(ControlRate * Math.Clamp(holdMs, 0, 2500) * 0.001f);
         }
 
         public void SetTriggerLevel(float level) => _triggerLevel = level;
@@ -997,50 +1204,210 @@ public sealed class AudioEngine : IDisposable
         {
             int read = source.Read(buffer, offset, count);
             bool enabled = _enabled;
-            if (!enabled && _gain >= 0.9999f)
+            if (!enabled && _envDb >= -0.02f && _stage1Db >= -0.02f)
             {
-                _gain = 1f;
+                _envDb = 0f;
+                _stage1Db = 0f;
+                _heldTargetDb = 0f;
+                _lastGain = 1f;
                 _active = false;
                 _holdLeft = 0;
+                _delayAcc = 0;
                 return read;
             }
+
             float trig = enabled ? _triggerLevel : 0f;
-            float openLin = _openThreshLin;
-            float closeLin = _closeThreshLin;
-            float duckLin = _duckGainLin;
+            float trigDb = trig > 1e-5f ? MathF.Max(-90f, 20f * MathF.Log10(trig)) : -90f;
+            float amountDb = _amountDb;
+            float threshDb = _thresholdDb;
+            float kneeDb = _kneeDb;
+            float kneeHalf = kneeDb * 0.5f;
+            float hystDb = _hysteresisDb;
             float atk = _attackCoeff;
             float rel = _releaseCoeff;
-            int holdMax = _holdSamples;
-            float gain = _gain;
-            bool active = enabled && _active;
-            int holdLeft = enabled ? _holdLeft : 0;
+            int delayReq = _triggerDelayBlocks;
+            int holdMax = _holdBlocks;
+            bool smooth = _smoothCurve;
 
-            for (int i = 0; i + 1 < read; i += 2)
+            float detDb = _detDb;
+            float stage1Db = _stage1Db;
+            float envDb = _envDb;
+            float heldTargetDb = _heldTargetDb;
+            float curGain = _lastGain;
+            int delayAcc = _delayAcc;
+            int holdLeft = enabled ? _holdLeft : 0;
+            bool active = enabled && _active;
+
+            int totalFrames = read / 2;
+            int frame = 0;
+            while (frame < totalFrames)
             {
+                int block = Math.Min(ControlBlock, totalFrames - frame);
+
+                float detCoeff = trigDb > detDb ? DetAttackCoeff : DetReleaseCoeff;
+                detDb = detCoeff * detDb + (1f - detCoeff) * trigDb;
+
+                float openStart = threshDb - kneeHalf;
+                float closeStart = threshDb - hystDb - kneeHalf;
+
                 if (enabled)
                 {
-                    if (trig >= openLin)
+                    if (!active)
                     {
-                        active = true;
-                        holdLeft = holdMax;
+                        if (detDb >= openStart)
+                        {
+                            if (++delayAcc >= delayReq)
+                            {
+                                active = true;
+                                holdLeft = holdMax;
+                                heldTargetDb = 0f;
+                            }
+                        }
+                        else
+                        {
+                            delayAcc = 0;
+                        }
                     }
-                    else if (active)
+                    else
                     {
-                        if (trig >= closeLin) holdLeft = holdMax;
-                        else if (holdLeft > 0) holdLeft--;
-                        else active = false;
+                        if (detDb >= closeStart)
+                            holdLeft = holdMax;
+                        else if (holdLeft > 0)
+                            holdLeft--;
+                        else
+                        {
+                            active = false;
+                            delayAcc = 0;
+                            heldTargetDb = 0f;
+                        }
                     }
                 }
-                float target = active ? duckLin : 1f;
-                float coeff = target < gain ? atk : rel;
-                gain = coeff * gain + (1f - coeff) * target;
-                buffer[offset + i] *= gain;
-                buffer[offset + i + 1] *= gain;
+                else
+                {
+                    active = false;
+                    delayAcc = 0;
+                    holdLeft = 0;
+                    heldTargetDb = 0f;
+                }
+
+                float targetDb = 0f;
+                if (active)
+                {
+                    if (kneeDb <= 0.1f || detDb >= threshDb + kneeHalf)
+                    {
+                        targetDb = amountDb;
+                        heldTargetDb = amountDb;
+                    }
+                    else if (detDb > openStart)
+                    {
+                        float u = Math.Clamp((detDb - openStart) / kneeDb, 0f, 1f);
+                        float s = u * u * (3f - 2f * u); // C1 smoothstep soft knee
+                        float instTarget = amountDb * s;
+                        if (instTarget < heldTargetDb) heldTargetDb = instTarget;
+                        else heldTargetDb = 0.992f * heldTargetDb + 0.008f * instTarget;
+                        targetDb = heldTargetDb;
+                    }
+                    else
+                    {
+                        targetDb = heldTargetDb;
+                    }
+                }
+
+                if (smooth)
+                {
+                    float c1 = targetDb < stage1Db ? atk : rel;
+                    stage1Db = c1 * stage1Db + (1f - c1) * targetDb;
+                    float c2 = stage1Db < envDb ? atk : rel;
+                    envDb = c2 * envDb + (1f - c2) * stage1Db;
+                }
+                else
+                {
+                    float c = targetDb < envDb ? atk : rel;
+                    envDb = c * envDb + (1f - c) * targetDb;
+                    stage1Db = envDb;
+                }
+
+                float nextGain = envDb >= -0.005f ? 1f : MathF.Pow(10f, envDb / 20f);
+                float step = (nextGain - curGain) / block;
+                int baseIdx = offset + frame * 2;
+                for (int k = 0; k < block; k++)
+                {
+                    curGain += step;
+                    buffer[baseIdx + k * 2] *= curGain;
+                    buffer[baseIdx + k * 2 + 1] *= curGain;
+                }
+                curGain = nextGain;
+                frame += block;
             }
-            _gain = gain;
-            _active = active;
+
+            _detDb = detDb;
+            _stage1Db = stage1Db;
+            _envDb = envDb;
+            _heldTargetDb = heldTargetDb;
+            _lastGain = curGain;
+            _delayAcc = delayAcc;
             _holdLeft = holdLeft;
+            _active = active;
             return read;
+        }
+    }
+
+    /// <summary>Lightweight silent WASAPI capture used purely for global Auto-Ducking level detection when the chosen input device is not an active scene AudioInput source.</summary>
+    private sealed class SidechainMonitor : IDisposable
+    {
+        private readonly WasapiCapture _capture;
+        public string DeviceId { get; }
+        public volatile float Level;
+        public volatile bool Stopped;
+
+        public SidechainMonitor(string deviceId)
+        {
+            DeviceId = deviceId;
+            using var en = new MMDeviceEnumerator();
+            using var dev = en.GetDevice(deviceId);
+            if (dev.State != DeviceState.Active)
+                throw new InvalidOperationException("Capture device is not active.");
+            try { _capture = new WasapiCapture(dev, true, 16); }
+            catch { _capture = new WasapiCapture(dev, false, 20); }
+            var fmt = _capture.WaveFormat;
+            _capture.DataAvailable += (_, e) =>
+            {
+                if (e.BytesRecorded <= 0) return;
+                float sumSq = 0f;
+                int count = 0;
+                if (fmt.Encoding == WaveFormatEncoding.IeeeFloat && fmt.BitsPerSample == 32)
+                {
+                    int n = e.BytesRecorded / 4;
+                    for (int i = 0; i < n; i++)
+                    {
+                        float s = BitConverter.ToSingle(e.Buffer, i * 4);
+                        sumSq += s * s;
+                    }
+                    count = n;
+                }
+                else if (fmt.BitsPerSample == 16)
+                {
+                    int n = e.BytesRecorded / 2;
+                    for (int i = 0; i < n; i++)
+                    {
+                        float s = BitConverter.ToInt16(e.Buffer, i * 2) / 32768f;
+                        sumSq += s * s;
+                    }
+                    count = n;
+                }
+                if (count > 0)
+                    Level = MathF.Sqrt(sumSq / count);
+            };
+            _capture.RecordingStopped += (_, _) => { Stopped = true; Level = 0f; };
+            _capture.StartRecording();
+        }
+
+        public void Dispose()
+        {
+            Stopped = true;
+            Level = 0f;
+            try { _capture.StopRecording(); } catch { }
+            try { _capture.Dispose(); } catch { }
         }
     }
 

@@ -14,6 +14,78 @@ public sealed class TtsWordFilter
 {
     public static readonly TtsWordFilter Empty = new(true, true, Array.Empty<string>());
 
+    /// <summary>
+    /// Curated default blocklist of terms and phrases that commonly trigger bans, mutes, or TOS violations
+    /// on Twitch, TikTok LIVE, and Kick (Polish &amp; English). Users can freely add, remove, or edit entries.
+    /// </summary>
+    public static readonly string[] DefaultBannedWords =
+    {
+        // --- Racial & ethnic slurs (EN & PL) — Twitch / TikTok / Kick zero-tolerance ---
+        "nigger", "niggers", "nigga", "niggas", "niggaz", "niglet", "nigg3r", "negro",
+        "czarnuch", "czarnuchy", "czarnuchu", "czarnucha", "czarnuchem", "murzyn", "murzyny", "murzynie",
+        "chink", "chinks", "gook", "gooks", "spic", "spics", "wetback", "beaner", "kike", "kikes",
+        "kyke", "coon", "coons", "darkie", "raghead", "towelhead", "sandnigger", "paki", "pakis",
+        "zipperhead", "jigaboo", "sambo", "golliwog", "redskin", "chinaman", "wop", "dago",
+        "zyd", "zydzi", "zydzie", "zydow", "zydem", "zydka", "zydki", "jude",
+        "ciapaty", "ciapaci", "ciapak", "ciapaki", "brudas", "brudasy",
+        "cygan", "cyganie", "cygany", "cyganow",
+        "ukrop", "ukropy", "banderowiec", "banderowcy", "kacap", "kacapy", "moskal", "moskale", "szwab", "szwaby",
+
+        // --- Homophobic & transphobic slurs (EN & PL) — Twitch / TikTok / Kick zero-tolerance ---
+        "fag", "fags", "faggot", "faggots", "faggit", "dyke", "dykes", "tranny", "trannies",
+        "shemale", "ladyboy", "sodomite", "queer",
+        "pedal", "pedale", "pedaly", "pedalek", "pedalow", "pedalem", "pederasta", "pederasty",
+        "ciota", "cioty", "cioto", "ciotka", "cwel", "cwele", "cwelu", "cwelow", "cwelem", "lesba", "lesby",
+
+        // --- Severe ableist / hate slurs (Twitch & TikTok strict TOS) ---
+        "retard", "retards", "retarded", "spastic", "mongoloid", "autist",
+        "downie", "uposledzony", "uposledzona", "niedorozwoj", "spierdolina",
+
+        // --- Self-harm & suicide encouragement (EN & PL) — instant ban on all platforms ---
+        "kys", "kill yourself", "kill urself", "go die", "commit suicide", "end your life",
+        "hang yourself", "neck yourself", "rope yourself", "slit your wrists", "drink bleach",
+        "jump off a bridge", "shoot yourself",
+        "zabij sie", "zabijcie sie", "powies sie", "podetnij sobie", "podetnij zyly",
+        "popelnij samobojstwo", "samobojstwo", "skocz z okna", "skocz z mostu", "skocz z dachu",
+        "idz sie zabic", "wypij wybielacz", "zdychaj", "zdechnij",
+
+        // --- Extremism, Nazism, Holocaust denial, terrorism (EN & PL) ---
+        "heil hitler", "sieg heil", "adolf hitler", "hitler", "nazista", "nazisci", "nazizm",
+        "swastyka", "swastika", "holokaust", "holocaust", "auschwitz", "komora gazowa",
+        "do gazu", "zagazowac", "ku klux klan", "kkk", "white power", "white supremacy",
+        "1488", "neonazi", "gestapo", "waffen ss", "al qaeda", "al kaida",
+        "jihad", "dzihad", "terrorysta", "zamach bombowy", "allahu akbar",
+
+        // --- CSAM, pedophilia, sexual violence & non-consensual content (EN & PL) ---
+        "pedofil", "pedofilia", "pedophile", "pedophilia", "child porn", "kiddie porn",
+        "lolicon", "shotacon", "groomer", "grooming",
+        "gwalt", "zgwalcic", "zgwalce", "zgwalcony", "gwalciciel", "rapist", "raping",
+        "zoofil", "zoophilia", "bestiality", "nekrofil", "necrophilia", "incest", "kazirodztwo",
+
+        // --- Explicit sexual / pornographic terms (TikTok LIVE & Twitch strict moderation) ---
+        "pornhub", "xvideos", "xnxx", "onlyfans", "redtube", "brazzers", "chaturbate", "stripchat",
+        "hentai", "bukkake", "deepthroat", "blowjob", "handjob", "rimjob", "footjob", "cumshot",
+        "creampie", "gangbang", "bdsm", "dildo", "vibrator", "masturbate", "masturbation",
+        "masturbacja", "sperma", "ejakulacja", "orgazm", "orgasm", "penis", "vagina", "wagina",
+        "clitoris", "lechtaczka", "cunt", "cunts", "twat", "whore", "whores", "slut", "sluts",
+        "skank", "bitch", "motherfucker", "cocksucker", "dickhead",
+        "ruchac", "rucham", "wyrucham", "ruchanie", "dziwka", "dziwki", "szmata", "szmaty",
+        "kurwa", "kurwy", "kurwo", "skurwysyn", "skurwysyny", "skurwiel", "skurwiele",
+        "chuj", "chuje", "chuju", "chuja", "kutas", "kutasy", "kutasa", "fiut", "fiuty",
+        "pizda", "pizdy", "pizdo", "cipa", "cipka", "cipki",
+        "jebac", "jebany", "jebana", "jebane", "wyjebac", "zajebie", "rozjebie",
+        "pierdolic", "pierdolony", "pierdolona", "spierdalaj", "wypierdalaj", "zapierdole",
+
+        // --- Hard drugs & illegal substances (TikTok LIVE strict ban) ---
+        "kokaina", "cocaine", "heroina", "heroin", "amfetamina", "amphetamine",
+        "metamfetamina", "methamphetamine", "mefedron", "fentanyl", "ecstasy", "extasy",
+        "mdma", "narkotyki", "diler narkotykow",
+
+        // --- Swatting, doxxing & violent threats ---
+        "swatting", "swatted", "zswatuje", "doxx", "doxxing", "doxxed", "zdoxuje",
+        "adres zamieszkania", "podloze bombe", "bomb threat",
+    };
+
     private sealed class Rule
     {
         public required string RawClean { get; init; }
@@ -21,6 +93,7 @@ public sealed class TtsWordFilter
         public required string Compact { get; init; }
         public required string CollapsedSpaced { get; init; }
         public required string CollapsedCompact { get; init; }
+        public required bool WholeTokenOnly { get; init; }
         public required bool UseCompact { get; init; }
         public required bool UseCollapsedSpaced { get; init; }
         public required bool UseCollapsedCompact { get; init; }
@@ -88,6 +161,7 @@ public sealed class TtsWordFilter
                 Compact = compact,
                 CollapsedSpaced = collapsedSpaced,
                 CollapsedCompact = collapsedCompact,
+                WholeTokenOnly = compact.Length <= 3 && !spaced.Contains(' '),
                 UseCompact = compact.Length >= 4,
                 UseCollapsedSpaced = collapsedSpacedNonSpace >= 3,
                 UseCollapsedCompact = collapsedCompact.Length >= 4,
@@ -170,9 +244,24 @@ public sealed class TtsWordFilter
         return false;
     }
 
+    private static bool ContainsWholeToken(string haystack, string needle)
+    {
+        if (needle.Length == 0 || haystack.Length < needle.Length) return false;
+        int idx = 0;
+        while ((idx = haystack.IndexOf(needle, idx, StringComparison.Ordinal)) >= 0)
+        {
+            bool leftOk = idx == 0 || haystack[idx - 1] == ' ';
+            int end = idx + needle.Length;
+            bool rightOk = end == haystack.Length || haystack[end] == ' ';
+            if (leftOk && rightOk) return true;
+            idx++;
+        }
+        return false;
+    }
+
     private static bool MatchesRawOrForms(Rule r, string rawClean, in InputForms f)
     {
-        if (rawClean.Contains(r.RawClean, StringComparison.OrdinalIgnoreCase))
+        if (!r.WholeTokenOnly && rawClean.Contains(r.RawClean, StringComparison.OrdinalIgnoreCase))
             return true;
         if (r.Spaced.Length == 0)
             return false;
@@ -183,18 +272,36 @@ public sealed class TtsWordFilter
     {
         if (r.Spaced.Length > 0)
         {
-            if (f.Spaced.Contains(r.Spaced, StringComparison.Ordinal)) return true;
-            if (f.NoIntraPunct.Contains(r.Spaced, StringComparison.Ordinal)) return true;
-            if (f.MergedSingles.Contains(r.Spaced, StringComparison.Ordinal)) return true;
+            if (r.WholeTokenOnly)
+            {
+                if (ContainsWholeToken(f.Spaced, r.Spaced)) return true;
+                if (ContainsWholeToken(f.NoIntraPunct, r.Spaced)) return true;
+                if (ContainsWholeToken(f.MergedSingles, r.Spaced)) return true;
+            }
+            else
+            {
+                if (f.Spaced.Contains(r.Spaced, StringComparison.Ordinal)) return true;
+                if (f.NoIntraPunct.Contains(r.Spaced, StringComparison.Ordinal)) return true;
+                if (f.MergedSingles.Contains(r.Spaced, StringComparison.Ordinal)) return true;
+            }
         }
         if (r.UseCompact && r.Compact.Length > 0 && f.Compact.Contains(r.Compact, StringComparison.Ordinal))
             return true;
 
         if (r.UseCollapsedSpaced && r.CollapsedSpaced.Length > 0)
         {
-            if (f.CollapsedSpaced.Contains(r.CollapsedSpaced, StringComparison.Ordinal)) return true;
-            if (f.CollapsedNoIntraPunct.Contains(r.CollapsedSpaced, StringComparison.Ordinal)) return true;
-            if (f.CollapsedMergedSingles.Contains(r.CollapsedSpaced, StringComparison.Ordinal)) return true;
+            if (r.WholeTokenOnly)
+            {
+                if (ContainsWholeToken(f.CollapsedSpaced, r.CollapsedSpaced)) return true;
+                if (ContainsWholeToken(f.CollapsedNoIntraPunct, r.CollapsedSpaced)) return true;
+                if (ContainsWholeToken(f.CollapsedMergedSingles, r.CollapsedSpaced)) return true;
+            }
+            else
+            {
+                if (f.CollapsedSpaced.Contains(r.CollapsedSpaced, StringComparison.Ordinal)) return true;
+                if (f.CollapsedNoIntraPunct.Contains(r.CollapsedSpaced, StringComparison.Ordinal)) return true;
+                if (f.CollapsedMergedSingles.Contains(r.CollapsedSpaced, StringComparison.Ordinal)) return true;
+            }
         }
         if (r.UseCollapsedCompact && r.CollapsedCompact.Length > 0 && f.CollapsedCompact.Contains(r.CollapsedCompact, StringComparison.Ordinal))
             return true;

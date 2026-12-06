@@ -100,6 +100,10 @@ public sealed record SourceDef
     public bool AlertGiftMuted { get; set; }
     public bool AlertFollowMuted { get; set; }
     public int AlertDurationSec { get; set; } = 5;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AlertGiftDurationSec { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AlertFollowDurationSec { get; set; }
     public bool AlertOnGift { get; set; } = true;
     public bool AlertOnFollow { get; set; } = true;
 
@@ -121,11 +125,15 @@ public sealed record SourceDef
     // auto-ducking (sidechain from microphone)
     public bool DuckingEnabled { get; set; }
     public string DuckingSourceId { get; set; } = ""; // "" = auto (first active microphone)
-    public float DuckingAmountDb { get; set; } = -12f;
-    public float DuckingThresholdDb { get; set; } = -32f;
-    public int DuckingAttackMs { get; set; } = 30;
-    public int DuckingReleaseMs { get; set; } = 400;
-    public int DuckingHoldMs { get; set; } = 150;
+    public float DuckingAmountDb { get; set; } = -10f;
+    public float DuckingThresholdDb { get; set; } = -34f;
+    public float DuckingKneeDb { get; set; } = 6f;
+    public float DuckingHysteresisDb { get; set; } = 3f;
+    public int DuckingTriggerDelayMs { get; set; } = 20;
+    public int DuckingAttackMs { get; set; } = 140;
+    public int DuckingReleaseMs { get; set; } = 900;
+    public int DuckingHoldMs { get; set; } = 400;
+    public bool DuckingSmoothCurve { get; set; } = true;
 
     // native Goal Bar overlay
     public string GoalTitle { get; set; } = "Cel: Diamenty";
@@ -305,7 +313,31 @@ public sealed class AppSettings
     public int TtsMaxChars { get; set; } = 140;
     public bool TtsFilterEnabled { get; set; } = true;
     public bool TtsFilterSmartMatch { get; set; } = true;
+    public bool TtsDefaultFilterLoaded { get; set; }
     public List<string> TtsFilterWords { get; set; } = new();
+
+    // ---------- Global Auto-Ducking ----------
+    public bool GlobalDuckingEnabled { get; set; }
+    public string GlobalDuckingInputDeviceId { get; set; } = ""; // "" = auto mic, "src:<id>" = AudioInput source, or Windows MMDevice ID
+    public float GlobalDuckingAmountDb { get; set; } = -10f;
+    public float GlobalDuckingThresholdDb { get; set; } = -34f;
+    public float GlobalDuckingKneeDb { get; set; } = 6f;
+    public float GlobalDuckingHysteresisDb { get; set; } = 3f;
+    public int GlobalDuckingTriggerDelayMs { get; set; } = 20;
+    public int GlobalDuckingAttackMs { get; set; } = 140;
+    public int GlobalDuckingHoldMs { get; set; } = 400;
+    public int GlobalDuckingReleaseMs { get; set; } = 900;
+    public bool GlobalDuckingSmoothCurve { get; set; } = true;
+    public bool GlobalDuckingTargetsConfigured { get; set; }
+    public List<string> GlobalDuckingTargetIds { get; set; } = new();
+
+    // ---------- Tipply Latest Donation Dock ----------
+    public string TipplyProfileUrl { get; set; } = "https://tipply.pl/@zayo";
+    public string TipplyWidgetUrl { get; set; } = "";
+    public string TipplyLastDonor { get; set; } = "";
+    public string TipplyLastAmount { get; set; } = "";
+    public string TipplyLastMessage { get; set; } = "";
+    public string TipplyLastTimestamp { get; set; } = "";
 
     // ---------- Native Soundboard ----------
     public List<SoundboardPad> SoundboardPads { get; set; } = new();
@@ -505,11 +537,8 @@ public sealed class AppSettings
     public void NormalizeTtsFilter()
     {
         if (TtsFilterWords == null)
-        {
             TtsFilterWords = new();
-            return;
-        }
-        var cleaned = new List<string>(TtsFilterWords.Count);
+        var cleaned = new List<string>(TtsFilterWords.Count + (TtsDefaultFilterLoaded ? 0 : TikStream.Capture.TtsWordFilter.DefaultBannedWords.Length));
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var w in TtsFilterWords)
         {
@@ -517,7 +546,20 @@ public sealed class AppSettings
             if (trimmed.Length == 0 || !seen.Add(trimmed)) continue;
             cleaned.Add(trimmed);
         }
+        if (!TtsDefaultFilterLoaded)
+        {
+            foreach (var w in TikStream.Capture.TtsWordFilter.DefaultBannedWords)
+            {
+                var trimmed = (w ?? "").Trim();
+                if (trimmed.Length == 0 || !seen.Add(trimmed)) continue;
+                cleaned.Add(trimmed);
+            }
+            TtsDefaultFilterLoaded = true;
+        }
         TtsFilterWords = cleaned;
+        GlobalDuckingTargetIds ??= new();
+        if (string.IsNullOrWhiteSpace(TipplyProfileUrl))
+            TipplyProfileUrl = "https://tipply.pl/@zayo";
     }
 
     public void NormalizeVideo()
